@@ -294,7 +294,9 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
           logRuns: options.logRuns,
           onProgress: (event) => writeErr(formatStartProgress(event, program.opts<{ plain?: boolean }>().plain))
         });
-      await emit(options.events ? events : summarizeStartEvents(events));
+      if (options.events || options.promptOnly || options.dryRun) {
+        await emit(options.events ? events : summarizeStartEvents(events));
+      }
     });
 
   try {

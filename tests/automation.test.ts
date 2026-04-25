@@ -4,6 +4,19 @@ import { execa } from "execa";
 import { describe, expect, it } from "vitest";
 import { commitAll, gitStatus, jsonRun, readJson, run, tempRepo } from "./helpers.js";
 
+type StartEventLike = {
+  type: string;
+  dir?: string;
+  prompt?: string;
+  events?: string;
+  agentConfig?: {
+    reasoningEffort?: string;
+    executionMode?: string;
+    resumedSession?: { tool: string; sessionId: string };
+  };
+  files?: Array<{ path: string }>;
+};
+
 describe("sdlc start automation", () => {
   it("runs implementation and review agents with activeRun recovery", async () => {
     const cwd = await tempRepo();
@@ -13,26 +26,21 @@ describe("sdlc start automation", () => {
     await jsonRun(["task", "create", "--epic", "1", "Implement feature"], cwd);
     await commitAll(cwd);
 
-    const summary = await jsonRun<{
-      status: string;
-      runLogs: Array<{ dir: string; prompt: string; events: string; agentConfig: { reasoningEffort: string; executionMode: string } }>;
-      agentConfigs: Array<{ reasoningEffort: string; executionMode: string }>;
-      fileChanges: Array<{ files: Array<{ path: string }> }>;
-    }>(
-      ["start", "--epic", "1"],
+    const events = await jsonRun<Array<StartEventLike>>(
+      ["start", "--epic", "1", "--events"],
       cwd
     );
     const data = await readJson<{ activeRun: unknown; tasks: Record<string, { status: string }> }>(path.join(cwd, ".sdlc/data.json"));
-    const runLog = summary.runLogs[0];
-    const fileChanges = summary.fileChanges[0];
+    const runLog = events.find((event) => event.type === "run-log");
+    const fileChanges = events.find((event) => event.type === "file-changes");
 
-    expect(summary.status).toBe("completed");
+    expect(events.at(-1)).toMatchObject({ type: "completed" });
     expect(runLog?.dir).toMatch(/^\.sdlc\/runs\//);
     await expect(fs.readFile(path.join(cwd, runLog!.prompt!), "utf8")).resolves.toContain("Action: implement-task");
     await expect(fs.readFile(path.join(cwd, runLog!.events!), "utf8")).resolves.toContain("\"type\":\"agent-output\"");
     await expect(fs.readFile(path.join(cwd, runLog!.dir, "command.json"), "utf8")).resolves.toContain('"agentConfig"');
     expect(runLog?.agentConfig).toMatchObject({ reasoningEffort: "medium", executionMode: "custom" });
-    expect(summary.agentConfigs[0]).toMatchObject({ reasoningEffort: "medium", executionMode: "custom" });
+    expect(events.find((event) => event.type === "agent-start")?.agentConfig).toMatchObject({ reasoningEffort: "medium", executionMode: "custom" });
     expect(fileChanges?.files?.some((file) => file.path === "implementation.txt")).toBe(true);
     expect(data.tasks["1"]?.status).toBe("done");
     expect(data.activeRun).toBeNull();
@@ -49,7 +57,7 @@ describe("sdlc start automation", () => {
     await jsonRun(["story", "create", "--epic", "1", "--brief", "Need persistence", "Persistence"], cwd);
     await commitAll(cwd);
 
-    await jsonRun(["start", "--epic", "1", "--once"], cwd);
+    await jsonRun(["start", "--epic", "1", "--once", "--events"], cwd);
     const data = await readJson<{ activeRun: unknown; stories: Record<string, { status: string }>; tasks: Record<string, unknown> }>(
       path.join(cwd, ".sdlc/data.json")
     );
@@ -79,11 +87,13 @@ describe("sdlc start automation", () => {
     await jsonRun(["task", "create", "--epic", "1", "Implement feature"], cwd);
     await commitAll(cwd);
 
-    await jsonRun(["start", "--epic", "1", "--once"], cwd);
+    const result = await run(["start", "--epic", "1", "--once"], cwd);
     const data = await readJson<{ activeRun: { agentSession?: { tool: string; sessionId: string }; codexThreadId?: string } | null; tasks: Record<string, { status: string }> }>(
       path.join(cwd, ".sdlc/data.json")
     );
 
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("");
     expect(data.tasks["1"]?.status).toBe("to-be-reviewed");
     expect(data.activeRun?.agentSession).toEqual({ tool: "codex", sessionId: "fake-thread-1" });
     expect(data.activeRun?.codexThreadId).toBeUndefined();
@@ -100,7 +110,7 @@ describe("sdlc start automation", () => {
     const result = await run(["start", "--epic", "1", "--once"], cwd);
 
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("\"status\": \"completed\"");
+    expect(result.stdout).toBe("");
     expect(result.stdout).not.toContain("\"type\": \"agent-output\"");
     expect(result.stderr).toContain("reasoning");
     expect(result.stderr).toContain("agent config");
@@ -137,7 +147,7 @@ describe("sdlc start automation", () => {
     await jsonRun(["task", "create", "--epic", "1", "Implement feature"], cwd);
     await commitAll(cwd);
 
-    await jsonRun(["start", "--epic", "1"], cwd);
+    await jsonRun(["start", "--epic", "1", "--events"], cwd);
 
     expect(await gitStatus(cwd)).toBe("");
     const log = await execa("git", ["log", "--oneline"], { cwd });
@@ -171,11 +181,11 @@ describe("sdlc start automation", () => {
     };
     await fs.writeFile(dataPath, JSON.stringify(data, null, 2) + "\n");
 
-    const summary = await jsonRun<{ status: string; sessions: unknown[] }>(["start", "--epic", "1"], cwd);
+    const events = await jsonRun<Array<StartEventLike>>(["start", "--epic", "1", "--events"], cwd);
     const recovered = await readJson<{ activeRun: unknown }>(dataPath);
 
-    expect(summary.status).toBe("completed");
-    expect(summary.sessions).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ type: "completed" });
+    expect(events.filter((event) => event.type === "agent-session")).toEqual([]);
     expect(recovered.activeRun).toBeNull();
     expect(await gitStatus(cwd)).toBe("");
     const log = await execa("git", ["log", "--oneline"], { cwd });
@@ -203,14 +213,12 @@ describe("sdlc start automation", () => {
     };
     await fs.writeFile(dataPath, JSON.stringify(data, null, 2) + "\n");
 
-    const summary = await jsonRun<{
-      agentConfigs: Array<{ resumedSession?: { tool: string; sessionId: string } }>;
-    }>(["start", "--epic", "1", "--once"], cwd);
+    const events = await jsonRun<Array<StartEventLike>>(["start", "--epic", "1", "--once", "--events"], cwd);
     const rewritten = await readJson<{ activeRun: { agentSession?: { tool: string; sessionId: string }; codexThreadId?: string } | null }>(
       dataPath
     );
 
-    expect(summary.agentConfigs[0]?.resumedSession).toEqual({ tool: "codex", sessionId: "old-thread" });
+    expect(events.find((event) => event.type === "agent-start")?.agentConfig?.resumedSession).toEqual({ tool: "codex", sessionId: "old-thread" });
     expect(rewritten.activeRun?.agentSession).toEqual({ tool: "codex", sessionId: "fake-thread-1" });
     expect(rewritten.activeRun?.codexThreadId).toBeUndefined();
   });
