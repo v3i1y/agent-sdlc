@@ -1,13 +1,15 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execa } from "execa";
+import type { AgentSession } from "./agentProviders.js";
 import { assertFound, fail } from "./errors.js";
-import { appendTaskNote, heading, headingWithBody, parseMarkdownTitle, readOptionalFile, writeNewMarkdown } from "./markdown.js";
+import { appendMarkdownNote, appendTaskNote, heading, headingWithBody, parseMarkdownTitle, readOptionalFile, writeNewMarkdown } from "./markdown.js";
 import {
   actionForTaskStatus,
   createInitialData,
   epicStatuses,
   storyStatuses,
+  taskComplexities,
   taskStatuses,
   taskTransitions,
   type ActiveRun,
@@ -19,6 +21,8 @@ import {
   type SdlcData,
   type StoryRecord,
   type StoryStatus,
+  type TaskComplexity,
+  type TaskWorkAction,
   type TaskRecord,
   type TaskStatus,
   type WorkAction,
@@ -32,6 +36,7 @@ import {
   pathExists,
   resolveWorkspacePath,
   toRelativePath,
+  withWorkspaceLock,
   writeData,
   type Workspace
 } from "./storage.js";
@@ -48,8 +53,10 @@ export class SdlcService {
   }
 
   async init(options: { force?: boolean } = {}) {
-    const workspace = await initWorkspace(this.cwd, options);
-    return { workspace: ".sdlc", dataFile: ".sdlc/data.json", docs: ".sdlc/docs", data: workspace.data };
+    return this.withMutation(async () => {
+      const workspace = await initWorkspace(this.cwd, options);
+      return { workspace: ".sdlc", dataFile: ".sdlc/data.json", docs: ".sdlc/docs", data: workspace.data };
+    });
   }
 
   async workspaceRoot(): Promise<string> {
@@ -57,6 +64,7 @@ export class SdlcService {
   }
 
   async createEpic(title: string, options: { requirementsFile?: string; designFile?: string } = {}) {
+    return this.withMutation(async () => {
     const workspace = await loadOrCreateWorkspace(this.cwd);
     const id = workspace.data.nextIds.epic++;
     const now = this.timestamp();
@@ -67,6 +75,7 @@ export class SdlcService {
     const design = options.designFile
       ? await this.existingRelativePath(workspace.root, options.designFile)
       : `${epicDir}/design.md`;
+    const context = `${epicDir}/context.md`;
 
     if (!options.requirementsFile) {
       await writeNewMarkdown(resolveWorkspacePath(workspace.root, requirements), heading(`${title} Requirements`));
@@ -74,17 +83,19 @@ export class SdlcService {
     if (!options.designFile) {
       await writeNewMarkdown(resolveWorkspacePath(workspace.root, design), heading(`${title} Design`));
     }
+    await writeNewMarkdown(resolveWorkspacePath(workspace.root, context), heading(`${title} Context`));
 
     const record: EpicRecord = {
       id,
       status: "open",
-      files: { requirements, design },
+      files: { requirements, design, context },
       createdAt: now,
       updatedAt: now
     };
     workspace.data.epics[String(id)] = record;
     await writeData(workspace.root, workspace.data);
     return this.presentEpic(workspace.root, record);
+    });
   }
 
   async listEpics(options: { status?: EpicStatus } = {}) {
@@ -111,6 +122,7 @@ export class SdlcService {
   }
 
   async editEpic(id: number, options: { status?: EpicStatus; requirementsFile?: string; designFile?: string }) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     const epic = this.getEpic(workspace.data, id);
     if (options.status) assertStatus(options.status, epicStatuses, "invalid_epic_status");
@@ -120,6 +132,7 @@ export class SdlcService {
     epic.updatedAt = this.timestamp();
     await writeData(workspace.root, workspace.data);
     return this.presentEpic(workspace.root, epic);
+    });
   }
 
   async createStory(
@@ -132,6 +145,7 @@ export class SdlcService {
       specFile?: string;
     }
   ) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     this.getEpic(workspace.data, options.epicId);
     const id = workspace.data.nextIds.story++;
@@ -140,16 +154,18 @@ export class SdlcService {
     const spec = options.specFile
       ? await this.existingRelativePath(workspace.root, options.specFile)
       : `.sdlc/docs/epic-${options.epicId}/stories/story-${id}/spec.md`;
+    const context = `.sdlc/docs/epic-${options.epicId}/stories/story-${id}/context.md`;
 
     if (!options.specFile) {
       const brief = options.briefFile ? await fs.readFile(options.briefFile, "utf8") : options.brief;
       await writeNewMarkdown(resolveWorkspacePath(workspace.root, spec), headingWithBody(title, brief));
     }
+    await writeNewMarkdown(resolveWorkspacePath(workspace.root, context), heading(`${title} Context`));
 
     const record: StoryRecord = {
       id,
       epicId: options.epicId,
-      files: { spec },
+      files: { spec, context },
       dependsOn,
       status: "open",
       createdAt: now,
@@ -160,6 +176,7 @@ export class SdlcService {
     this.assertNoDependencyCycle(workspace.data);
     await writeData(workspace.root, workspace.data);
     return this.presentStory(workspace.root, workspace.data, record);
+    });
   }
 
   async listStories(options: { epicId?: number; status?: StoryStatus; ready?: boolean; blocked?: boolean } = {}) {
@@ -187,6 +204,7 @@ export class SdlcService {
   }
 
   async editStory(id: number, options: { status?: StoryStatus; specFile?: string }) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     const story = this.getStory(workspace.data, id);
     if (options.status) assertStatus(options.status, storyStatuses, "invalid_story_status");
@@ -195,6 +213,7 @@ export class SdlcService {
     story.updatedAt = this.timestamp();
     await writeData(workspace.root, workspace.data);
     return this.presentStory(workspace.root, workspace.data, story);
+    });
   }
 
   async createTask(
@@ -206,8 +225,10 @@ export class SdlcService {
       body?: string;
       bodyFile?: string;
       taskFile?: string;
+      complexity?: TaskComplexity;
     }
   ) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     let epicId = options.epicId;
     if (options.storyId) {
@@ -223,6 +244,8 @@ export class SdlcService {
     const id = workspace.data.nextIds.task++;
     const now = this.timestamp();
     const dependsOn = this.parseRefs(options.dependsOn ?? []);
+    const complexity = options.complexity ?? "medium";
+    assertStatus(complexity, taskComplexities, "invalid_task_complexity");
     const taskPath = options.taskFile
       ? await this.existingRelativePath(workspace.root, options.taskFile)
       : options.storyId
@@ -239,6 +262,7 @@ export class SdlcService {
       epicId,
       storyId: options.storyId,
       status: "open",
+      complexity,
       files: { task: taskPath },
       dependsOn,
       createdAt: now,
@@ -249,6 +273,7 @@ export class SdlcService {
     this.assertNoDependencyCycle(workspace.data);
     await writeData(workspace.root, workspace.data);
     return this.presentTask(workspace.root, workspace.data, record);
+    });
   }
 
   async listTasks(options: { epicId?: number; storyId?: number; status?: TaskStatus; ready?: boolean; blocked?: boolean } = {}) {
@@ -274,18 +299,23 @@ export class SdlcService {
     return { ...presented, content };
   }
 
-  async editTask(id: number, options: { status?: TaskStatus; taskFile?: string }) {
+  async editTask(id: number, options: { status?: TaskStatus; taskFile?: string; complexity?: TaskComplexity }) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     const task = this.getTask(workspace.data, id);
     if (options.status) assertStatus(options.status, taskStatuses, "invalid_task_status");
+    if (options.complexity) assertStatus(options.complexity, taskComplexities, "invalid_task_complexity");
     if (options.status) task.status = options.status;
+    if (options.complexity) task.complexity = options.complexity;
     if (options.taskFile) task.files.task = await this.existingRelativePath(workspace.root, options.taskFile);
     task.updatedAt = this.timestamp();
     await writeData(workspace.root, workspace.data);
     return this.presentTask(workspace.root, workspace.data, task);
+    });
   }
 
   async setTaskStatus(id: number, status: TaskStatus, options: { force?: boolean } = {}) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     const task = this.getTask(workspace.data, id);
     assertStatus(status, taskStatuses, "invalid_task_status");
@@ -297,9 +327,11 @@ export class SdlcService {
     await this.updateDerivedStoryStatus(workspace.data, task.storyId);
     await writeData(workspace.root, workspace.data);
     return this.presentTask(workspace.root, workspace.data, task);
+    });
   }
 
   async addTaskNote(id: number, body: string, options: { author?: string; file?: string } = {}) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     const task = this.getTask(workspace.data, id);
     const note = options.file ? await fs.readFile(options.file, "utf8") : body;
@@ -307,9 +339,35 @@ export class SdlcService {
     task.updatedAt = this.timestamp();
     await writeData(workspace.root, workspace.data);
     return this.presentTask(workspace.root, workspace.data, task);
+    });
+  }
+
+  async showContext(options: { epicId?: number; storyId?: number }) {
+    return this.withMutation(async () => {
+    const workspace = await loadWorkspace(this.cwd);
+    const target = this.contextTarget(workspace, options);
+    await this.ensureContextFile(workspace.root, target.path, `${target.label} Context`);
+    await writeData(workspace.root, workspace.data);
+    const content = await fs.readFile(resolveWorkspacePath(workspace.root, target.path), "utf8");
+    return { type: target.type, id: target.id, file: target.path, content };
+    });
+  }
+
+  async addContextNote(options: { epicId?: number; storyId?: number; body: string; author?: string; file?: string }) {
+    return this.withMutation(async () => {
+    const workspace = await loadWorkspace(this.cwd);
+    const target = this.contextTarget(workspace, options);
+    await this.ensureContextFile(workspace.root, target.path, `${target.label} Context`);
+    const note = options.file ? await fs.readFile(options.file, "utf8") : options.body;
+    await appendMarkdownNote(workspace.root, target.path, note, { author: options.author, now: this.now(), heading: "Context" });
+    target.record.updatedAt = this.timestamp();
+    await writeData(workspace.root, workspace.data);
+    return { type: target.type, id: target.id, file: target.path };
+    });
   }
 
   async addDependency(type: EntityType, id: number, refText: string) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     const ref = this.parseRef(refText);
     this.validateRefsExist(workspace.data, [ref]);
@@ -323,9 +381,11 @@ export class SdlcService {
     return type === "story"
       ? this.presentStory(workspace.root, workspace.data, record as StoryRecord)
       : this.presentTask(workspace.root, workspace.data, record as TaskRecord);
+    });
   }
 
   async removeDependency(type: EntityType, id: number, refText: string) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     const ref = this.parseRef(refText);
     const record = type === "story" ? this.getStory(workspace.data, id) : this.getTask(workspace.data, id);
@@ -339,9 +399,15 @@ export class SdlcService {
     return type === "story"
       ? this.presentStory(workspace.root, workspace.data, record as StoryRecord)
       : this.presentTask(workspace.root, workspace.data, record as TaskRecord);
+    });
   }
 
   async next(options: { epicId?: number; storyId?: number; claim?: boolean; taskOnly?: boolean } = {}) {
+    if (options.claim) return this.withMutation(() => this.nextUnlocked(options));
+    return this.nextUnlocked(options);
+  }
+
+  private async nextUnlocked(options: { epicId?: number; storyId?: number; claim?: boolean; taskOnly?: boolean } = {}) {
     const workspace = await loadWorkspace(this.cwd);
     const epicId = options.epicId ?? (options.storyId ? this.getStory(workspace.data, options.storyId).epicId : undefined);
     if (!epicId) fail("missing_epic", "Next requires --epic or --story.");
@@ -372,11 +438,13 @@ export class SdlcService {
       if (Number(key) !== epic.id) errors.push(`Epic key ${key} does not match id ${epic.id}.`);
       await this.validateFile(workspace.root, epic.files.requirements, errors);
       await this.validateFile(workspace.root, epic.files.design, errors);
+      if (epic.files.context) await this.validateFile(workspace.root, epic.files.context, errors);
     }
     for (const [key, story] of Object.entries(workspace.data.stories)) {
       if (Number(key) !== story.id) errors.push(`Story key ${key} does not match id ${story.id}.`);
       if (!workspace.data.epics[String(story.epicId)]) errors.push(`Story ${story.id} references missing epic ${story.epicId}.`);
       await this.validateFile(workspace.root, story.files.spec, errors);
+      if (story.files.context) await this.validateFile(workspace.root, story.files.context, errors);
       for (const ref of story.dependsOn) {
         if (!this.refExists(workspace.data, ref)) errors.push(`Story ${story.id} references missing dependency ${ref.type}:${ref.id}.`);
       }
@@ -405,17 +473,42 @@ export class SdlcService {
   }
 
   async setActiveRun(item: WorkItem) {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     await this.claim(workspace, item);
     await writeData(workspace.root, workspace.data);
     return workspace.data.activeRun;
+    });
+  }
+
+  async setActiveRunAgentSession(session: AgentSession) {
+    return this.withMutation(async () => {
+    const workspace = await loadWorkspace(this.cwd);
+    if (!workspace.data.activeRun) return null;
+    workspace.data.activeRun.agentSession = session;
+    delete workspace.data.activeRun.codexThreadId;
+    workspace.data.activeRun.updatedAt = this.timestamp();
+    await writeData(workspace.root, workspace.data);
+    return workspace.data.activeRun;
+    });
+  }
+
+  async setActiveRunCodexThread(threadId: string) {
+    return this.setActiveRunAgentSession({ tool: "codex", sessionId: threadId });
   }
 
   async clearActiveRun() {
+    return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     workspace.data.activeRun = null;
     await writeData(workspace.root, workspace.data);
     return { activeRun: null };
+    });
+  }
+
+  async getActiveRun() {
+    const workspace = await loadWorkspace(this.cwd);
+    return { activeRun: workspace.data.activeRun };
   }
 
   async isGitDirty(root: string): Promise<boolean> {
@@ -425,6 +518,10 @@ export class SdlcService {
     } catch {
       return false;
     }
+  }
+
+  private async withMutation<T>(callback: () => Promise<T>): Promise<T> {
+    return withWorkspaceLock(this.cwd, callback);
   }
 
   async selectNext(workspace: Workspace, epicId: number, options: { taskOnly?: boolean; storyId?: number } = {}): Promise<NextResult | null> {
@@ -440,8 +537,18 @@ export class SdlcService {
 
     const dirty = await this.isGitDirty(workspace.root);
     if (dirty) {
-      const reviewTask = await this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested"], options.storyId);
+      const reviewTask = await this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested"], { storyId: options.storyId });
       if (reviewTask) return reviewTask;
+    }
+
+    const inProgressTask = await this.firstReadyTask(workspace, epicId, ["in-progress"], { storyId: options.storyId });
+    if (inProgressTask) return inProgressTask;
+
+    if (!options.taskOnly && !options.storyId) {
+      const expandedStoryTask = await this.firstReadyTask(workspace, epicId, ["open"], {
+        taskFilter: (task) => Boolean(task.storyId && workspace.data.stories[String(task.storyId)]?.status === "in-progress")
+      });
+      if (expandedStoryTask) return expandedStoryTask;
     }
 
     if (!options.taskOnly) {
@@ -449,10 +556,10 @@ export class SdlcService {
       if (story) return story;
     }
 
-    const openTask = await this.firstReadyTask(workspace, epicId, ["open"], options.storyId);
+    const openTask = await this.firstReadyTask(workspace, epicId, ["open"], { storyId: options.storyId });
     if (openTask) return openTask;
 
-    return this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested"], options.storyId);
+    return this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested"], { storyId: options.storyId });
   }
 
   private async firstReadyStory(workspace: Workspace, epicId: number): Promise<NextResult | null> {
@@ -475,8 +582,21 @@ export class SdlcService {
     return null;
   }
 
-  private async firstReadyTask(workspace: Workspace, epicId: number, statuses: TaskStatus[], storyId?: number): Promise<NextResult | null> {
-    for (const task of Object.values(workspace.data.tasks).filter((candidate) => candidate.epicId === epicId && (!storyId || candidate.storyId === storyId) && statuses.includes(candidate.status)).sort(byId)) {
+  private async firstReadyTask(
+    workspace: Workspace,
+    epicId: number,
+    statuses: TaskStatus[],
+    options: { storyId?: number; taskFilter?: (task: TaskRecord) => boolean } = {}
+  ): Promise<NextResult | null> {
+    for (const task of Object.values(workspace.data.tasks)
+      .filter(
+        (candidate) =>
+          candidate.epicId === epicId &&
+          (!options.storyId || candidate.storyId === options.storyId) &&
+          statuses.includes(candidate.status) &&
+          (!options.taskFilter || options.taskFilter(candidate))
+      )
+      .sort(byId)) {
       const blockedBy = await this.blockedBy(workspace.data, { type: "task", id: task.id });
       if (blockedBy.length === 0 && !this.hasCancelledParent(workspace.data, task)) {
         const action = actionForTaskStatus(task.status);
@@ -489,6 +609,7 @@ export class SdlcService {
           storyId: task.storyId,
           title: await parseMarkdownTitle(workspace.root, task.files.task, `Task ${task.id}`),
           status: task.status,
+          complexity: task.complexity ?? "medium",
           ready: true,
           blockedBy
         };
@@ -513,7 +634,7 @@ export class SdlcService {
       };
     }
     const task = this.getTask(workspace.data, activeRun.itemId);
-    const action = actionForTaskStatus(task.status);
+    const action = actionForTaskStatus(task.status) ?? completedActiveTaskAction(task.status, activeRun.action);
     if (!action) fail("invalid_active_run", `Active run action ${activeRun.action} does not match task ${task.id}.`);
     return {
       type: "task",
@@ -523,6 +644,7 @@ export class SdlcService {
       storyId: task.storyId,
       title: await parseMarkdownTitle(workspace.root, task.files.task, `Task ${task.id}`),
       status: task.status,
+      complexity: task.complexity ?? "medium",
       ready: true,
       blockedBy: []
     };
@@ -530,14 +652,17 @@ export class SdlcService {
 
   private async claim(workspace: Workspace, item: WorkItem): Promise<void> {
     const now = this.timestamp();
+    const previous = workspace.data.activeRun;
     workspace.data.activeRun = {
       itemType: item.type,
       itemId: item.id,
       action: item.action,
       epicId: item.epicId,
-      startedAt: workspace.data.activeRun?.startedAt ?? now,
+      startedAt: previous?.startedAt ?? now,
       updatedAt: now
     };
+    if (previous?.agentSession) workspace.data.activeRun.agentSession = previous.agentSession;
+    if (previous?.codexThreadId) workspace.data.activeRun.codexThreadId = previous.codexThreadId;
     if (item.type === "task" && item.status === "open") {
       const task = this.getTask(workspace.data, item.id);
       task.status = "in-progress";
@@ -564,16 +689,42 @@ export class SdlcService {
     const epic = this.getEpic(data, item.epicId);
     const files: WorkContext["files"] = {
       requirements: epic.files.requirements,
-      design: epic.files.design
+      design: epic.files.design,
+      epicContext: epic.files.context
     };
     if (item.type === "story") {
-      files.spec = this.getStory(data, item.id).files.spec;
+      const story = this.getStory(data, item.id);
+      files.spec = story.files.spec;
+      files.storyContext = story.files.context;
     } else {
       const task = this.getTask(data, item.id);
       files.task = task.files.task;
-      if (task.storyId) files.spec = this.getStory(data, task.storyId).files.spec;
+      if (task.storyId) {
+        const story = this.getStory(data, task.storyId);
+        files.spec = story.files.spec;
+        files.storyContext = story.files.context;
+      }
     }
     return { files };
+  }
+
+  private contextTarget(workspace: Workspace, options: { epicId?: number; storyId?: number }) {
+    if (options.storyId) {
+      const story = this.getStory(workspace.data, options.storyId);
+      const context = story.files.context ?? `.sdlc/docs/epic-${story.epicId}/stories/story-${story.id}/context.md`;
+      story.files.context = context;
+      return { type: "story" as const, id: story.id, path: context, record: story, label: `Story ${story.id}` };
+    }
+    if (!options.epicId) fail("missing_context_target", "Context requires --epic or --story.");
+    const epic = this.getEpic(workspace.data, options.epicId);
+    const context = epic.files.context ?? `.sdlc/docs/epic-${epic.id}/context.md`;
+    epic.files.context = context;
+    return { type: "epic" as const, id: epic.id, path: context, record: epic, label: `Epic ${epic.id}` };
+  }
+
+  private async ensureContextFile(root: string, relativePath: string, title: string): Promise<void> {
+    if (await pathExists(resolveWorkspacePath(root, relativePath))) return;
+    await writeNewMarkdown(resolveWorkspacePath(root, relativePath), heading(title));
   }
 
   private async presentEpic(root: string, epic: EpicRecord) {
@@ -611,6 +762,7 @@ export class SdlcService {
       storyId: task.storyId,
       title: await parseMarkdownTitle(root, task.files.task, `Task ${task.id}`),
       status: task.status,
+      complexity: task.complexity ?? "medium",
       files: task.files,
       dependsOn: task.dependsOn,
       ready: blockedBy.length === 0 && !this.hasCancelledParent(data, task),
@@ -716,6 +868,11 @@ export class SdlcService {
 
 function byId<T extends { id: number }>(left: T, right: T): number {
   return left.id - right.id;
+}
+
+function completedActiveTaskAction(status: TaskStatus, action: WorkAction): TaskWorkAction | null {
+  if (status === "done" && (action === "review-task" || action === "address-review")) return action;
+  return null;
 }
 
 function sameRef(left: DependencyRef, right: DependencyRef): boolean {

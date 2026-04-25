@@ -20,7 +20,10 @@ export function agentHelp(): AgentHelp {
       "Read the Markdown files listed by `sdlc next --epic <id>` before changing code.",
       "Keep work scoped to the selected story or task.",
       "Create a new task for newly discovered work instead of expanding the current task.",
+      "When planning a story, create medium-sized implementation tasks and avoid tiny mechanical task splits.",
       "Append implementation notes, review feedback, and rejected-feedback rationale to task.md.",
+      "Record cross-task discoveries in epic or story context so future agents do not rediscover them.",
+      "Leave commit-required workflow changes uncommitted; `sdlc start` validates and commits approved work.",
       "Leave unrelated user changes untouched."
     ],
     commands: [
@@ -41,8 +44,16 @@ export function agentHelp(): AgentHelp {
         purpose: "Append a timestamped note to task.md."
       },
       {
+        command: "sdlc context note --epic <epic-id> <text>",
+        purpose: "Append durable context that applies across an epic."
+      },
+      {
+        command: "sdlc context note --story <story-id> <text>",
+        purpose: "Append durable context that applies across tasks in one story."
+      },
+      {
         command: "sdlc task create --story <story-id> <title>",
-        purpose: "Create a focused implementation task under a story."
+        purpose: "Create a medium-sized focused implementation task under a story; include --complexity low|medium|high."
       },
       {
         command: "sdlc task create --epic <epic-id> <title>",
@@ -68,8 +79,11 @@ export function agentHelp(): AgentHelp {
           "Read epic requirements, epic design, and story spec.",
           "Expand spec.md into a full technical specification.",
           "Create implementation tasks with `sdlc task create --story <story-id> ...`.",
+          "Prefer one medium-or-larger coherent implementation task over several tiny mechanical tasks.",
+          "Create only one task if the story is small enough to implement and review as one unit.",
+          "Give each created task a complexity rating with `--complexity low|medium|high`.",
           "Add dependencies when needed.",
-          "Mark the story in-progress and clear activeRun before committing."
+          "Mark the story in-progress and leave changes uncommitted for `sdlc start` to commit."
         ]
       },
       {
@@ -79,6 +93,7 @@ export function agentHelp(): AgentHelp {
           "Implement only the task scope.",
           "Run verification.",
           "Append notes with `sdlc task note`.",
+          "Append reusable findings with `sdlc context note --story <story-id> ...` or `sdlc context note --epic <epic-id> ...`.",
           "Move the task to to-be-reviewed and leave changes uncommitted."
         ]
       },
@@ -88,7 +103,7 @@ export function agentHelp(): AgentHelp {
           "Review uncommitted work for correctness, tests, regressions, and scope.",
           "Append review feedback to task.md.",
           "Move to change-requested for blocking feedback.",
-          "Move to done, clear activeRun, and commit when approving."
+          "Move to done when approving and leave changes uncommitted for `sdlc start` to commit."
         ]
       },
       {
@@ -98,7 +113,7 @@ export function agentHelp(): AgentHelp {
           "Apply valid in-scope feedback.",
           "Reject only clearly invalid or out-of-scope feedback and append rationale.",
           "Create follow-up tasks for valid out-of-scope work.",
-          "Move to done, clear activeRun, and commit."
+          "Move to done and leave changes uncommitted for `sdlc start` to commit."
         ]
       }
     ]

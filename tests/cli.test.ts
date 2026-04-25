@@ -39,22 +39,45 @@ describe("sdlc CLI", () => {
 
   it("creates markdown-first epics, stories, and tasks", async () => {
     const cwd = await tempRepo();
-    const epic = await jsonRun<{ id: number; files: { requirements: string; design: string } }>(["epic", "create", "Build CLI"], cwd);
-    const story = await jsonRun<{ id: number; files: { spec: string } }>(
+    const epic = await jsonRun<{ id: number; files: { requirements: string; design: string; context: string } }>(["epic", "create", "Build CLI"], cwd);
+    const story = await jsonRun<{ id: number; files: { spec: string; context: string } }>(
       ["story", "create", "--epic", "1", "--brief", "Use local files", "Persistence"],
       cwd
     );
-    const task = await jsonRun<{ id: number; files: { task: string } }>(["task", "create", "--story", "1", "--body", "Implement it", "Write storage"], cwd);
+    const task = await jsonRun<{ id: number; complexity: string; files: { task: string } }>(
+      ["task", "create", "--story", "1", "--body", "Implement it", "--complexity", "high", "Write storage"],
+      cwd
+    );
     const epicTask = await jsonRun<{ files: { task: string } }>(["task", "create", "--epic", "1", "Audit design"], cwd);
 
     expect(epic.id).toBe(1);
     expect(story.id).toBe(1);
     expect(task.id).toBe(1);
+    expect(task.complexity).toBe("high");
     expect(epicTask.files.task).toBe(".sdlc/docs/epic-1/tasks/task-2.md");
     await expect(fs.readFile(path.join(cwd, epic.files.requirements), "utf8")).resolves.toBe("# Build CLI Requirements\n");
     await expect(fs.readFile(path.join(cwd, epic.files.design), "utf8")).resolves.toBe("# Build CLI Design\n");
+    await expect(fs.readFile(path.join(cwd, epic.files.context), "utf8")).resolves.toBe("# Build CLI Context\n");
     await expect(fs.readFile(path.join(cwd, story.files.spec), "utf8")).resolves.toBe("# Persistence\n\nUse local files\n");
+    await expect(fs.readFile(path.join(cwd, story.files.context), "utf8")).resolves.toBe("# Persistence Context\n");
     await expect(fs.readFile(path.join(cwd, task.files.task), "utf8")).resolves.toBe("# Write storage\n\nImplement it\n");
+  });
+
+  it("serializes concurrent task creation so ids and data are not lost", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["story", "create", "--epic", "1", "Persistence"], cwd);
+
+    await Promise.all(
+      Array.from({ length: 20 }, (_, index) => jsonRun(["task", "create", "--story", "1", `Concurrent task ${index + 1}`], cwd))
+    );
+
+    const tasks = await jsonRun<Array<{ id: number; files: { task: string } }>>(["task", "list", "--story", "1"], cwd);
+    expect(tasks.map((task) => task.id)).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
+    expect(new Set(tasks.map((task) => task.files.task)).size).toBe(20);
+    await expect(readJson<{ nextIds: { task: number }; tasks: Record<string, unknown> }>(path.join(cwd, ".sdlc/data.json"))).resolves.toMatchObject({
+      nextIds: { task: 21 }
+    });
   });
 
   it("emits deterministic plain output with --plain", async () => {
@@ -77,6 +100,24 @@ describe("sdlc CLI", () => {
     expect(content).toContain("### Note - ");
     expect(content).toContain("Author: agent");
     expect(content).toContain("Found a path");
+  });
+
+  it("appends shared context notes to epic and story markdown", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["story", "create", "--epic", "1", "Persistence"], cwd);
+    await jsonRun(["context", "note", "--epic", "1", "--author", "agent", "Use existing storage helpers"], cwd);
+    await jsonRun(["context", "note", "--story", "1", "Parser lives beside storage"], cwd);
+
+    const epicContext = await jsonRun<{ file: string; content: string }>(["context", "show", "--epic", "1"], cwd);
+    const storyContext = await jsonRun<{ file: string; content: string }>(["context", "show", "--story", "1"], cwd);
+
+    expect(epicContext.file).toBe(".sdlc/docs/epic-1/context.md");
+    expect(epicContext.content).toContain("### Context - ");
+    expect(epicContext.content).toContain("Author: agent");
+    expect(epicContext.content).toContain("Use existing storage helpers");
+    expect(storyContext.file).toBe(".sdlc/docs/epic-1/stories/story-1/context.md");
+    expect(storyContext.content).toContain("Parser lives beside storage");
   });
 
   it("validates dependencies and blocks dependent work", async () => {
@@ -111,6 +152,36 @@ describe("sdlc CLI", () => {
     );
     expect(claimed.item).toMatchObject({ type: "task", status: "in-progress" });
     expect(claimed.activeRun).toMatchObject({ itemType: "task", itemId: 1 });
+  });
+
+  it("prioritizes ready tasks from an expanded story before specifying later stories", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["story", "create", "--epic", "1", "Persistence"], cwd);
+    await jsonRun(["story", "create", "--epic", "1", "Reporting"], cwd);
+    await jsonRun(["story", "edit", "1", "--status", "in-progress"], cwd);
+    await jsonRun(["task", "create", "--story", "1", "Implement persistence"], cwd);
+
+    const next = await jsonRun<{ item: { type: string; id: number; action: string; storyId?: number } }>(["next", "--epic", "1"], cwd);
+    expect(next.item).toMatchObject({ type: "task", id: 1, storyId: 1, action: "implement-task" });
+  });
+
+  it("recovers ready in-progress tasks when activeRun is missing", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["story", "create", "--epic", "1", "Persistence"], cwd);
+    await jsonRun(["story", "create", "--epic", "1", "Reporting"], cwd);
+    await jsonRun(["story", "edit", "1", "--status", "in-progress"], cwd);
+    await jsonRun(["task", "create", "--story", "1", "Finish persistence"], cwd);
+    await jsonRun(["task", "status", "1", "in-progress"], cwd);
+
+    const next = await jsonRun<{ item: { type: string; id: number; status: string; action: string; storyId?: number }; activeRun: null }>(
+      ["next", "--epic", "1"],
+      cwd
+    );
+
+    expect(next.item).toMatchObject({ type: "task", id: 1, storyId: 1, status: "in-progress", action: "implement-task" });
+    expect(next.activeRun).toBeNull();
   });
 
   it("rejects dependency cycles", async () => {

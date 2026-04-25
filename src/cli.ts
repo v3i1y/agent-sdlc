@@ -2,12 +2,15 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Command, CommanderError } from "commander";
+import { Marked } from "marked";
+import { markedTerminal } from "marked-terminal";
 import { agentHelp, agentHelpText } from "./agentHelp.js";
-import { startLoop } from "./automation.js";
+import { startLoop, type AgentConfig, type StartEvent } from "./automation.js";
+import { loadSdlcConfig } from "./config.js";
 import { SdlcService } from "./domain.js";
 import { AppError, isAppError } from "./errors.js";
 import { errorJson, json, plain } from "./format.js";
-import type { EpicStatus, StoryStatus, TaskStatus } from "./types.js";
+import type { EpicStatus, StoryStatus, TaskComplexity, TaskStatus } from "./types.js";
 
 type CliIo = {
   cwd?: string;
@@ -39,6 +42,47 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
   };
 
   program.command("init").option("--force", "Overwrite existing data.json").action((options) => emit(service.init(options)));
+
+  const config = program.command("config").description("Inspect resolved SDLC configuration");
+  config.command("show").action(async () => {
+    const root = await service.workspaceRoot();
+    await emit(loadSdlcConfig(root));
+  });
+
+  const active = program.command("active").description("Inspect or clear active SDLC automation state");
+  active.command("show").action(() => emit(service.getActiveRun()));
+  active.command("abort").action(() => emit(service.clearActiveRun()));
+
+  const context = program.command("context").description("Read or update shared SDLC context");
+  context
+    .command("show")
+    .option("--epic <id>")
+    .option("--story <id>")
+    .action((options) =>
+      emit(
+        service.showContext({
+          epicId: options.epic ? numberArg(options.epic, "epic id") : undefined,
+          storyId: options.story ? numberArg(options.story, "story id") : undefined
+        })
+      )
+    );
+  context
+    .command("note [body]")
+    .option("--epic <id>")
+    .option("--story <id>")
+    .option("--author <name>")
+    .option("--file <path>")
+    .action((body = "", options) =>
+      emit(
+        service.addContextNote({
+          epicId: options.epic ? numberArg(options.epic, "epic id") : undefined,
+          storyId: options.story ? numberArg(options.story, "story id") : undefined,
+          body,
+          author: options.author,
+          file: options.file
+        })
+      )
+    );
 
   const agent = program.command("agent").description("Agent-oriented SDLC guidance");
   agent
@@ -146,6 +190,7 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
     .option("--body <text>")
     .option("--body-file <path>")
     .option("--task-file <path>")
+    .option("--complexity <complexity>", "Task complexity: low, medium, or high")
     .action((title, options) =>
       emit(
         service.createTask(title, {
@@ -154,7 +199,8 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
           dependsOn: options.dependsOn,
           body: options.body,
           bodyFile: options.bodyFile,
-          taskFile: options.taskFile
+          taskFile: options.taskFile,
+          complexity: options.complexity as TaskComplexity | undefined
         })
       )
     );
@@ -181,8 +227,15 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
     .command("edit <id>")
     .option("--status <status>")
     .option("--task-file <path>")
+    .option("--complexity <complexity>", "Task complexity: low, medium, or high")
     .action((id, options) =>
-      emit(service.editTask(numberArg(id, "task id"), { status: options.status as TaskStatus | undefined, taskFile: options.taskFile }))
+      emit(
+        service.editTask(numberArg(id, "task id"), {
+          status: options.status as TaskStatus | undefined,
+          taskFile: options.taskFile,
+          complexity: options.complexity as TaskComplexity | undefined
+        })
+      )
     );
   task
     .command("status <id> <status>")
@@ -227,23 +280,22 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
     .option("--dry-run")
     .option("--prompt-only")
     .option("--max-iterations <n>")
-    .option("--codex-cmd <command>")
-    .option("--codex-arg <arg>", "Additional argument passed to Codex", collect, [])
-    .option("--danger-bypass")
-    .action((options) =>
-      emit(
-        startLoop(service, {
+    .option("--new-thread", "Start a new agent session instead of resuming activeRun.agentSession")
+    .option("--no-log-runs", "Disable writing .sdlc/runs prompt and event logs")
+    .option("--events", "Emit the full start event stream as JSON")
+    .action(async (options) => {
+      const events = await startLoop(service, {
           epicId: numberArg(options.epic, "epic id"),
           once: Boolean(options.once),
           dryRun: Boolean(options.dryRun),
           promptOnly: Boolean(options.promptOnly),
           maxIterations: options.maxIterations ? numberArg(options.maxIterations, "max iterations") : undefined,
-          codexCmd: options.codexCmd,
-          codexArgs: options.codexArg,
-          dangerBypass: Boolean(options.dangerBypass)
-        })
-      )
-    );
+          newThread: Boolean(options.newThread),
+          logRuns: options.logRuns,
+          onProgress: (event) => writeErr(formatStartProgress(event, program.opts<{ plain?: boolean }>().plain))
+        });
+      await emit(options.events ? events : summarizeStartEvents(events));
+    });
 
   try {
     await program.parseAsync(argv);
@@ -263,11 +315,6 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
   }
 }
 
-function collect(value: string, previous: string[]): string[] {
-  previous.push(value);
-  return previous;
-}
-
 function numberArg(value: string, name: string): number {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
@@ -276,9 +323,485 @@ function numberArg(value: string, name: string): number {
   return parsed;
 }
 
+function collect(value: string, previous: string[]): string[] {
+  previous.push(value);
+  return previous;
+}
+
 function required(value: string | undefined, message: string): string {
   if (!value) throw new AppError("missing_argument", message);
   return value;
+}
+
+function summarizeStartEvents(events: StartEvent[]): StartSummary {
+  const completed = [...events].reverse().find((event) => event.type === "completed");
+  const noWork = [...events].reverse().find((event) => event.type === "no-work");
+  const prompts = events
+    .filter((event): event is Extract<StartEvent, { type: "prompt" }> => event.type === "prompt")
+    .map((event) => ({ iteration: event.iteration, work: summarizeWork(event.work), prompt: event.prompt }));
+  const runLogs = events
+    .filter((event): event is Extract<StartEvent, { type: "run-log" }> => event.type === "run-log")
+    .map((event) => ({
+      iteration: event.iteration,
+      work: summarizeWork(event.work),
+      dir: event.dir,
+      prompt: event.prompt,
+      events: event.events,
+      agentConfig: summarizeAgentConfig(event.agentConfig)
+    }));
+  const agentConfigs = events
+    .filter((event): event is Extract<StartEvent, { type: "agent-start" }> => event.type === "agent-start")
+    .map((event) => ({ iteration: event.iteration, work: summarizeWork(event.work), ...summarizeAgentConfig(event.agentConfig) }));
+  const sessions = events
+    .filter((event): event is Extract<StartEvent, { type: "agent-session" }> => event.type === "agent-session")
+    .map((event) => ({ iteration: event.iteration, work: summarizeWork(event.work), ...event.session }));
+  const commits = events
+    .filter((event): event is Extract<StartEvent, { type: "git-commit" }> => event.type === "git-commit")
+    .map((event) => ({ iteration: event.iteration, work: summarizeWork(event.work), message: event.message }));
+  const fileChanges = events
+    .filter((event): event is Extract<StartEvent, { type: "file-changes" }> => event.type === "file-changes")
+    .map((event) => ({ iteration: event.iteration, work: summarizeWork(event.work), files: event.files }));
+
+  const iterations = completed?.iterations ?? noWork?.iterations ?? events.filter((event) => event.type === "agent-complete").length;
+  const didWork = iterations > 0 || commits.length > 0 || fileChanges.length > 0 || prompts.length > 0;
+  return {
+    status: didWork ? "completed" : "no-work",
+    iterations,
+    stopReason: noWork ? "no-work" : "max-iterations",
+    runLogs,
+    agentConfigs,
+    sessions,
+    commits,
+    fileChanges,
+    prompts
+  };
+}
+
+type StartSummary = {
+  status: "completed" | "no-work";
+  iterations: number;
+  stopReason: "no-work" | "max-iterations";
+  runLogs: Array<{ iteration: number; work: WorkSummary; dir: string; prompt: string; events: string; agentConfig: AgentConfigSummary }>;
+  agentConfigs: Array<{ iteration: number; work: WorkSummary } & AgentConfigSummary>;
+  sessions: Array<{ iteration: number; work: WorkSummary; tool: string; sessionId: string }>;
+  commits: Array<{ iteration: number; work: WorkSummary; message: string }>;
+  fileChanges: Array<{ iteration: number; work: WorkSummary; files: Array<{ path: string; status: string }> }>;
+  prompts: Array<{ iteration: number; work: WorkSummary; prompt: string }>;
+};
+
+type WorkSummary = {
+  type: string;
+  id: number;
+  action: string;
+  title: string;
+};
+
+type AgentConfigSummary = {
+  tool: AgentConfig["tool"];
+  commandSource: AgentConfig["commandSource"];
+  executionMode: AgentConfig["executionMode"];
+  reasoningEffort: AgentConfig["reasoningEffort"];
+  reasoningEffortApplied: boolean;
+  resumedSession?: AgentConfig["resumedSession"];
+  commandPreview: string;
+  model?: string;
+  agent?: string;
+  variant?: string;
+};
+
+function summarizeWork(work: StartEvent extends infer Event ? Event extends { work: infer Work } ? Work : never : never): WorkSummary {
+  return {
+    type: work.type,
+    id: work.id,
+    action: work.action,
+    title: work.title
+  };
+}
+
+function summarizeAgentConfig(config: AgentConfig): AgentConfigSummary {
+  return {
+    tool: config.tool,
+    commandSource: config.commandSource,
+    executionMode: config.executionMode,
+    reasoningEffort: config.reasoningEffort,
+    reasoningEffortApplied: config.reasoningEffortApplied,
+    resumedSession: config.resumedSession,
+    commandPreview: config.commandPreview,
+    model: config.model,
+    agent: config.agent,
+    variant: config.variant
+  };
+}
+
+function formatStartProgress(event: StartEvent, plainMode = false): string {
+  const style = plainMode ? plainStyle : ansiStyle;
+  if (event.type === "agent-start") {
+    const resume = event.resumedSession ? ` resume=${event.resumedSession.sessionId}` : "";
+    const start = formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.bold("start")} ${event.work.type} ${event.work.id} ${style.dim(`(${event.work.action})`)}${style.dim(resume)}`);
+    const config = formatAgentConfig(event.work, event.agentConfig, style);
+    return `${start}\n${config}`;
+  }
+  if (event.type === "run-log") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim("log")} ${style.path(event.dir)}`)}\n`;
+  if (event.type === "agent-session") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim(`${event.session.tool} session`)} ${event.session.sessionId}`)}\n`;
+  if (event.type === "agent-complete") {
+    return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim(`${event.tool} exited`)} ${event.exitCode === 0 ? style.ok(String(event.exitCode)) : style.warn(String(event.exitCode))}`)}\n`;
+  }
+  if (event.type === "file-changes") return formatFileChanges(event.work, event.files, style);
+  if (event.type === "git-commit") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.ok("committed")} ${style.quote(event.message)}`)}\n`;
+  if (event.type === "interrupted") {
+    return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.warn("interrupted")} rerun start to resume${event.session ? ` session ${event.session.sessionId}` : ""}`)}\n`;
+  }
+  if (event.type === "completed") return `${style.sdlc("sdlc")} ${style.ok("completed")} ${event.iterations} iteration(s)\n`;
+  if (event.type === "no-work") return `${style.sdlc("sdlc")} ${style.dim("no eligible work")} epic ${event.epicId}\n`;
+  if (event.type === "agent-output") {
+    const summary = summarizeAgentLine(event.tool, event.line, style);
+    return summary ? `${formatWorkLine(event.work, style, `${style.agentTool(event.tool)} ${summary}`)}\n` : "";
+  }
+  return "";
+}
+
+function formatAgentConfig(work: Workish, config: AgentConfig, style: ProgressStyle): string {
+  const applied = config.reasoningEffortApplied ? "" : " requested";
+  const resume = config.resumedSession ? ` resume=${config.resumedSession.sessionId}` : "";
+  const model = config.model ? ` model=${config.model}` : "";
+  const agent = config.agent ? ` agent=${config.agent}` : "";
+  const variant = config.variant ? ` variant=${config.variant}` : "";
+  return `${formatWorkLine(work, style, `${style.sdlc("sdlc")} ${style.dim("agent config")} tool=${config.tool} reasoning=${config.reasoningEffort}${applied} mode=${config.executionMode} source=${config.commandSource}${model}${agent}${variant}${resume} command=${style.path(config.commandPreview)}`)}\n`;
+}
+
+type Workish = StartEvent extends infer Event ? Event extends { work: infer Work } ? Work : never : never;
+
+function formatWorkLine(work: Workish, style: ProgressStyle, message: string): string {
+  return `${style.dim(`[${work.type} ${work.id} ${workPhase(work)}]`)} ${message}`;
+}
+
+function workPhase(work: Workish): string {
+  if (work.action === "implement-task") return "coding";
+  if (work.action === "review-task") return "review";
+  if (work.action === "address-review") return "changes";
+  if (work.action === "specify-story") return "spec";
+  return work.action;
+}
+
+function summarizeAgentLine(tool: string, line: string, style = ansiStyle): string {
+  try {
+    const parsed = JSON.parse(line) as AgentJsonEvent;
+    if (tool === "opencode") return summarizeOpenCodeEvent(parsed, style);
+    if (parsed.type === "thread.started") return "";
+    if (parsed.type === "turn.started") return style.dim("turn started");
+    if (parsed.type === "turn.completed") return style.ok("turn completed");
+    if (parsed.type === "turn.failed") return `${style.warn("turn failed")}${parsed.error?.message ? `: ${parsed.error.message}` : ""}`;
+    if (parsed.type === "error") return parsed.message ? `${style.warn("error")}: ${parsed.message}` : style.warn("error");
+    if (parsed.type === "item.started") return summarizeItem("started", parsed.item ?? parsed.payload, style);
+    if (parsed.type === "item.completed") return summarizeItem("completed", parsed.item ?? parsed.payload, style);
+    if (parsed.type === "response_item") return summarizeItem("completed", parsed.payload, style);
+    if (parsed.type === "event_msg") return summarizeEventMessage(parsed.payload, style);
+    if (parsed.type) return style.dim(parsed.type);
+  } catch {
+    if (isCodexRolloutRecorderWarning(line)) {
+      return "";
+    }
+    return style.muted(previewText(line, { maxLines: 4, maxChars: 800 }));
+  }
+  return "";
+}
+
+function summarizeOpenCodeEvent(parsed: AgentJsonEvent, style: ProgressStyle): string {
+  if (parsed.type === "step_start") return style.dim("step started");
+  if (parsed.type === "step_finish") {
+    const tokens = parsed.part?.tokens ? ` ${singleLine(JSON.stringify(parsed.part.tokens))}` : "";
+    return `${style.ok("step finished")}${tokens ? ` ${style.muted(tokens)}` : ""}`;
+  }
+  if (parsed.type === "text") {
+    const text = parsed.part?.text ?? parsed.text ?? "";
+    return text ? `${style.agent("agent")}${formatMarkdownBlock(text, style)}` : "";
+  }
+  if (parsed.type === "reasoning") {
+    const text = parsed.part?.text ?? parsed.text ?? "";
+    return `${style.reasoning("reasoning")}${text ? formatMarkdownBlock(text, style) : " (no visible summary emitted)"}`;
+  }
+  if (parsed.type === "tool" || parsed.type === "tool_start" || parsed.type === "tool_finish") {
+    return summarizeItem(parsed.type === "tool_finish" ? "completed" : "started", parsed.part, style);
+  }
+  return parsed.type ? style.dim(parsed.type) : "";
+}
+
+function isCodexRolloutRecorderWarning(line: string): boolean {
+  return /ERROR codex_core::session: failed to record rollout items: thread \S+ not found/.test(line);
+}
+
+function formatFileChanges(work: Workish, files: Array<{ path: string; status: string }>, style = ansiStyle): string {
+  const visible = files.slice(0, 8);
+  const lines = [formatWorkLine(work, style, `${style.sdlc("sdlc")} ${style.bold("files changed")} ${style.dim(`(${files.length})`)}`)];
+  for (const file of visible) {
+    lines.push(`  ${style.status(file.status.padEnd(2))} ${style.path(file.path)}`);
+  }
+  if (files.length > visible.length) lines.push(`  ${style.dim(`+${files.length - visible.length} more`)}`);
+  return `${lines.join("\n")}\n`;
+}
+
+type ProgressStyle = {
+  renderMarkdown: boolean;
+  sdlc: (value: string) => string;
+  agentTool: (value: string) => string;
+  agent: (value: string) => string;
+  reasoning: (value: string) => string;
+  ok: (value: string) => string;
+  warn: (value: string) => string;
+  bold: (value: string) => string;
+  dim: (value: string) => string;
+  muted: (value: string) => string;
+  path: (value: string) => string;
+  status: (value: string) => string;
+  quote: (value: string) => string;
+};
+
+const color = (code: number, value: string) => `\u001b[${code}m${value}\u001b[0m`;
+const ansiStyle: ProgressStyle = {
+  renderMarkdown: true,
+  sdlc: (value) => color(2, color(36, value)),
+  agentTool: (value) => color(2, color(35, value)),
+  agent: (value) => color(1, color(32, value)),
+  reasoning: (value) => color(1, color(34, value)),
+  ok: (value) => color(2, color(32, value)),
+  warn: (value) => color(2, color(31, value)),
+  bold: (value) => color(2, color(1, value)),
+  dim: (value) => color(2, value),
+  muted: (value) => color(2, value),
+  path: (value) => color(2, color(33, value)),
+  status: (value) => color(2, color(36, value)),
+  quote: (value) => color(2, color(33, `"${value}"`))
+};
+const plainStyle: ProgressStyle = {
+  renderMarkdown: false,
+  sdlc: identity,
+  agentTool: identity,
+  agent: identity,
+  reasoning: identity,
+  ok: identity,
+  warn: identity,
+  bold: identity,
+  dim: identity,
+  muted: identity,
+  path: identity,
+  status: identity,
+  quote: (value) => `"${value}"`
+};
+
+function identity(value: string): string {
+  return value;
+}
+
+type AgentJsonEvent = {
+  type?: string;
+  message?: string;
+  error?: { message?: string };
+  item?: AgentItem;
+  payload?: AgentItem;
+  text?: string;
+  part?: AgentItem;
+};
+
+type AgentItem = {
+  type?: string;
+  status?: string;
+  text?: string;
+  message?: string;
+  summary?: unknown;
+  content?: unknown;
+  encrypted_content?: string;
+  name?: string;
+  input?: string;
+  arguments?: string;
+  output?: string;
+  call_id?: string;
+  phase?: string;
+  info?: unknown;
+  cmd?: string;
+  command?: string;
+  stdout?: string;
+  stderr?: string;
+  tokens?: unknown;
+};
+
+function summarizeItem(state: "started" | "completed", item: AgentItem | undefined, style: ProgressStyle): string {
+  if (!item) return style.dim(`item ${state}`);
+  switch (item.type) {
+    case "agent_message":
+    case "message":
+      return `${style.agent("agent")}${formatMarkdownBlock(extractMessageText(item), style)}`;
+    case "reasoning":
+      return `${style.reasoning("reasoning")}${formatReasoning(item, style)}`;
+    case "function_call":
+      return state === "started" ? `${formatCommandLabel(item, style)}${formatToolInput(item.arguments, style)}` : "";
+    case "function_call_output":
+      return `${style.bold("command output")} ${style.dim(item.call_id ?? "")}${formatToolOutput(item.output, style)}`;
+    case "custom_tool_call":
+      return state === "started" ? `${formatCommandLabel(item, style)}${formatToolInput(item.input, style)}` : "";
+    case "custom_tool_call_output":
+      return `${style.bold("command output")} ${style.dim(item.call_id ?? "")}${formatToolOutput(item.output, style)}`;
+    default:
+      return summarizeGenericItem(state, item, style);
+  }
+}
+
+function summarizeGenericItem(state: "started" | "completed", item: AgentItem, style: ProgressStyle): string {
+  const command = item.cmd ?? item.command ?? item.input ?? item.arguments;
+  const output = item.output ?? item.stdout ?? item.stderr;
+  if (command && looksToolLike(item)) {
+    if (state !== "started" && !output) return "";
+    return `${formatCommandLabel(item, style)}${formatToolInput(command, style)}`;
+  }
+  if (output && looksToolLike(item)) {
+    return `${style.bold("command output")} ${style.dim(item.call_id ?? item.name ?? item.type ?? "")}${formatToolOutput(output, style)}`;
+  }
+  return `${style.dim(item.type ?? "agent event")} ${style.muted(describeItem(item))}`;
+}
+
+function looksToolLike(item: AgentItem): boolean {
+  const type = item.type ?? "";
+  return /tool|command|exec|function|shell|patch|output/i.test(type) || Boolean(item.name || item.call_id);
+}
+
+function formatCommandLabel(item: AgentItem, style: ProgressStyle): string {
+  const name = item.name ?? item.type ?? "";
+  if (!name || /^(command_execution|exec_command|shell|bash|zsh|sh|function_call|custom_tool_call)$/.test(name)) {
+    return style.bold("running command");
+  }
+  return `${style.bold("running command")} ${style.path(name)}`;
+}
+
+function summarizeEventMessage(item: AgentItem | undefined, style: ProgressStyle): string {
+  if (!item) return style.dim("event");
+  if (item.type === "agent_message") return `${style.agent("agent")} ${item.phase ? style.dim(`[${item.phase}]`) : ""}${formatMarkdownBlock(item.message ?? "", style)}`;
+  if (item.type === "token_count") return `${style.dim("tokens")} ${style.muted(singleLine(JSON.stringify(item.info ?? {})))}`;
+  return summarizeItem("completed", item, style);
+}
+
+function extractMessageText(item: AgentItem): string {
+  if (item.text) return item.text;
+  if (item.message) return item.message;
+  if (Array.isArray(item.content)) {
+    return item.content
+      .map((part) => {
+        if (part && typeof part === "object" && "text" in part && typeof part.text === "string") return part.text;
+        return typeof part === "string" ? part : JSON.stringify(part);
+      })
+      .join("\n");
+  }
+  return item.content ? JSON.stringify(item.content, null, 2) : "";
+}
+
+function formatReasoning(item: AgentItem, style: ProgressStyle): string {
+  const summary = reasoningSummaryText(item.summary);
+  if (summary) return formatMarkdownBlock(summary, style);
+  if (item.text) return formatMarkdownBlock(item.text, style);
+  if (item.content) return formatMarkdownBlock(typeof item.content === "string" ? item.content : JSON.stringify(item.content, null, 2), style);
+  if (item.encrypted_content) return " (encrypted; no visible summary emitted)";
+  return " (no visible summary emitted)";
+}
+
+function reasoningSummaryText(summary: unknown): string {
+  if (!summary) return "";
+  if (typeof summary === "string") return summary;
+  if (Array.isArray(summary)) {
+    return summary
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object" && "text" in entry && typeof entry.text === "string") return entry.text;
+        return JSON.stringify(entry);
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return JSON.stringify(summary, null, 2);
+}
+
+function formatToolInput(input: string | undefined, style: ProgressStyle): string {
+  if (!input) return "";
+  try {
+    const parsed = JSON.parse(input) as Record<string, unknown>;
+    if (typeof parsed.cmd === "string") return `\n${indentMuted(previewText(parsed.cmd, { maxLines: 2, maxChars: 180 }), style)}`;
+    if (typeof parsed.command === "string") return `\n${indentMuted(previewText(parsed.command, { maxLines: 2, maxChars: 180 }), style)}`;
+    return `\n${indentMuted(previewText(JSON.stringify(parsed, null, 2), { maxLines: 4, maxChars: 240 }), style)}`;
+  } catch {
+    return `\n${indentMuted(previewText(input, { maxLines: 2, maxChars: 180 }), style)}`;
+  }
+}
+
+function formatToolOutput(output: string | undefined, style: ProgressStyle): string {
+  if (!output) return "";
+  return formatMutedBlock(previewText(output, { maxLines: 8, maxChars: 800 }), style);
+}
+
+function formatBlock(value: string): string {
+  if (!value) return "";
+  return `\n${indent(value)}`;
+}
+
+function formatMutedBlock(value: string, style: ProgressStyle): string {
+  if (!value) return "";
+  return `\n${indentMuted(value, style)}`;
+}
+
+function formatMarkdownBlock(value: string, style: ProgressStyle): string {
+  if (!value) return "";
+  if (!style.renderMarkdown) return formatBlock(value);
+  return formatBlock(renderMarkdown(value));
+}
+
+const markdownRenderer = new Marked(
+  markedTerminal({
+    reflowText: false,
+    width: process.stderr.columns || process.stdout.columns || 100,
+    showSectionPrefix: false
+  })
+);
+
+function renderMarkdown(value: string): string {
+  try {
+    const rendered = markdownRenderer.parse(value);
+    return typeof rendered === "string" ? rendered.trimEnd() : value;
+  } catch {
+    return value;
+  }
+}
+
+function previewText(value: string, options: { maxLines: number; maxChars: number }): string {
+  const lines = value.split(/\r?\n/);
+  const visibleLines = lines.slice(0, options.maxLines);
+  let preview = visibleLines.join("\n");
+  let truncated = lines.length > options.maxLines;
+  if (preview.length > options.maxChars) {
+    preview = preview.slice(0, options.maxChars).trimEnd();
+    truncated = true;
+  }
+  if (!truncated) return preview;
+  return `${preview}\n...`;
+}
+
+function indent(value: string): string {
+  return value.split(/\r?\n/).map((line) => `  ${line}`).join("\n");
+}
+
+function indentMuted(value: string, style: ProgressStyle): string {
+  return value
+    .split(/\r?\n/)
+    .map((line) => style.muted(`  ${line}`))
+    .join("\n");
+}
+
+function describeItem(item: AgentItem): string {
+  const type = item.type ?? "unknown";
+  const details = Object.entries(item)
+    .filter(([key]) => key !== "type" && key !== "encrypted_content")
+    .map(([key, value]) => `${key}=${singleLine(previewText(typeof value === "string" ? value : JSON.stringify(value), { maxLines: 2, maxChars: 300 }))}`)
+    .join(" ");
+  return details ? `${type} ${previewText(details, { maxLines: 4, maxChars: 900 })}` : type;
+}
+
+function singleLine(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
 }
 
 const entrypoint = process.argv[1] ? realpathSync(process.argv[1]) : "";

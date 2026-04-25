@@ -722,27 +722,28 @@ Options:
 sdlc start --epic <epic-id>
 ```
 
-Starts an automated Codex CLI loop for the selected epic.
+Starts an automated agentic coding loop for the selected epic.
 
 The command should:
 
 1. Poll the next eligible work item with `sdlc next --epic <epic-id> --json`.
-2. Generate a Codex prompt based on the item type, status, file paths, and required action.
-3. Invoke the configured Codex CLI command with that prompt.
-4. Wait for the Codex process to finish.
+2. Generate an agent prompt based on the item type, status, file paths, and required action.
+3. Invoke the configured agent provider with that prompt.
+4. Wait for the agent process to finish.
 5. Validate that the work item moved to an expected next status.
 6. Repeat until there is no eligible work left or an error requires human attention.
 
 Options:
 
 - `--once`: Run one work item and stop.
-- `--dry-run`: Print what would run without invoking Codex.
+- `--dry-run`: Print what would run without invoking an agent.
 - `--prompt-only`: Print the generated prompt for the next item.
 - `--max-iterations <n>`: Stop after at most `n` work items.
-- `--codex-cmd <command>`: Override the Codex CLI executable or command prefix.
+- `--new-thread`: Start a new agent session instead of resuming saved active run session metadata.
+- `--no-log-runs`: Disable `.sdlc/runs` prompt and event logs.
 - `--json`: Print structured loop events.
 
-The default Codex command can also be configured with an environment variable such as `SDLC_CODEX_CMD`.
+Agent provider configuration is optional and lives in `.sdlcrc.yml` or `.sdlcrc.yaml`. The CLI starts with hard-coded defaults, applies `~/.sdlcrc.yml` or `~/.sdlcrc.yaml`, then applies the workspace-root config file. Supported providers are `codex` and `opencode`; Codex is the default.
 
 ## Agent Workflow Requirements
 
@@ -762,7 +763,7 @@ After this point, the workflow can be automated with `sdlc start --epic <epic-id
 
 ### Open Story Workflow
 
-When `sdlc next --epic <epic-id>` returns an open story, the generated Codex prompt should instruct the agent to:
+When `sdlc next --epic <epic-id>` returns an open story, the generated agent prompt should instruct the agent to:
 
 1. Read the epic requirements and design.
 2. Read the story's brief `spec.md`.
@@ -777,7 +778,7 @@ The story expansion agent should not implement the tasks it creates.
 
 ### Open Task Workflow
 
-When the next item is an open task, the generated Codex prompt should instruct the agent to:
+When the next item is an open task, the generated agent prompt should instruct the agent to:
 
 1. Inspect available work:
 
@@ -815,7 +816,7 @@ The implementation agent should keep scope narrow. If it discovers related work 
 
 ### Review Task Workflow
 
-When the next item is a `to-be-reviewed` task, the generated Codex prompt should instruct the agent to:
+When the next item is a `to-be-reviewed` task, the generated agent prompt should instruct the agent to:
 
 1. Review the uncommitted work left by the previous implementation agent.
 2. Read the epic requirements, epic design, task document, and story specification when present.
@@ -829,7 +830,7 @@ Review agents should focus on correctness, regressions, missing tests, and scope
 
 ### Change-Requested Task Workflow
 
-When the next item is a `change-requested` task, the generated Codex prompt should instruct the agent to:
+When the next item is a `change-requested` task, the generated agent prompt should instruct the agent to:
 
 1. Read the review feedback appended to `task.md`.
 2. Apply the feedback when it is valid and in scope.
@@ -856,7 +857,7 @@ Every generated prompt should include:
 - The expected status transition.
 - The expected commit behavior.
 - A scope-control instruction: do not expand the task beyond its stated scope; create new tasks for newly discovered work.
-- An instruction to use relevant Codex skills or local project conventions when applicable.
+- An instruction to use relevant agent skills or local project conventions when applicable.
 
 Required prompt actions:
 

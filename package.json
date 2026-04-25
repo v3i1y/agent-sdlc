@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "install:global": "npm run build && npm install --global .",
+    "deploy": "npm run build && npm install --global .",
     "test": "vitest run",
     "test:global-install": "npm run build && node tests/global-install.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
@@ -22,6 +22,9 @@
   "dependencies": {
     "commander": "^12.1.0",
     "execa": "^9.6.0",
+    "marked": "^15.0.12",
+    "marked-terminal": "^7.3.0",
+    "yaml": "^2.8.3",
     "zod": "^3.25.76"
   },
   "devDependencies": {

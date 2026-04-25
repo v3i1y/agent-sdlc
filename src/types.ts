@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentTools } from "./config.js";
 
 export const epicStatuses = ["open", "in-progress", "done", "cancelled"] as const;
 export const storyStatuses = ["open", "in-progress", "done", "cancelled"] as const;
@@ -12,11 +13,13 @@ export const taskStatuses = [
 ] as const;
 
 export const workActions = ["specify-story", "implement-task", "review-task", "address-review"] as const;
+export const taskComplexities = ["low", "medium", "high"] as const;
 
 export type EpicStatus = (typeof epicStatuses)[number];
 export type StoryStatus = (typeof storyStatuses)[number];
 export type TaskStatus = (typeof taskStatuses)[number];
 export type WorkAction = (typeof workActions)[number];
+export type TaskComplexity = (typeof taskComplexities)[number];
 export type TaskWorkAction = Exclude<WorkAction, "specify-story">;
 export type EntityType = "story" | "task";
 
@@ -31,6 +34,7 @@ export type EpicRecord = {
   files: {
     requirements: string;
     design: string;
+    context?: string;
   };
   createdAt: string;
   updatedAt: string;
@@ -41,6 +45,7 @@ export type StoryRecord = {
   epicId: number;
   files: {
     spec: string;
+    context?: string;
   };
   dependsOn: DependencyRef[];
   status: StoryStatus;
@@ -53,6 +58,7 @@ export type TaskRecord = {
   epicId: number;
   storyId?: number;
   status: TaskStatus;
+  complexity?: TaskComplexity;
   files: {
     task: string;
   };
@@ -66,6 +72,11 @@ export type ActiveRun = {
   itemId: number;
   action: WorkAction;
   epicId: number;
+  agentSession?: {
+    tool: (typeof agentTools)[number];
+    sessionId: string;
+  };
+  codexThreadId?: string;
   startedAt: string;
   updatedAt: string;
 };
@@ -93,6 +104,13 @@ const activeRunSchema = z.object({
   itemId: z.number().int().positive(),
   action: z.enum(workActions),
   epicId: z.number().int().positive(),
+  agentSession: z
+    .object({
+      tool: z.enum(agentTools),
+      sessionId: z.string().min(1)
+    })
+    .optional(),
+  codexThreadId: z.string().optional(),
   startedAt: z.string(),
   updatedAt: z.string()
 });
@@ -102,7 +120,8 @@ const epicSchema = z.object({
   status: z.enum(epicStatuses),
   files: z.object({
     requirements: z.string().min(1),
-    design: z.string().min(1)
+    design: z.string().min(1),
+    context: z.string().min(1).optional()
   }),
   createdAt: z.string(),
   updatedAt: z.string()
@@ -112,7 +131,8 @@ const storySchema = z.object({
   id: z.number().int().positive(),
   epicId: z.number().int().positive(),
   files: z.object({
-    spec: z.string().min(1)
+    spec: z.string().min(1),
+    context: z.string().min(1).optional()
   }),
   dependsOn: z.array(dependencySchema).default([]),
   status: z.enum(storyStatuses),
@@ -125,6 +145,7 @@ const taskSchema = z.object({
   epicId: z.number().int().positive(),
   storyId: z.number().int().positive().optional(),
   status: z.enum(taskStatuses),
+  complexity: z.enum(taskComplexities).optional(),
   files: z.object({
     task: z.string().min(1)
   }),
@@ -165,6 +186,7 @@ export type WorkItem =
       storyId?: number;
       title: string;
       status: TaskStatus;
+      complexity?: TaskComplexity;
       ready: boolean;
       blockedBy: DependencyRef[];
     };
@@ -173,7 +195,9 @@ export type WorkContext = {
   files: {
     requirements: string;
     design: string;
+    epicContext?: string;
     spec?: string;
+    storyContext?: string;
     task?: string;
   };
 };

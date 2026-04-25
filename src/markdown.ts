@@ -38,13 +38,23 @@ export async function appendTaskNote(
   body: string,
   options: { author?: string; now?: Date } = {}
 ): Promise<void> {
+  return appendMarkdownNote(root, relativePath, body, options);
+}
+
+export async function appendMarkdownNote(
+  root: string,
+  relativePath: string,
+  body: string,
+  options: { author?: string; now?: Date; heading?: string } = {}
+): Promise<void> {
   const noteBody = body.trim();
   if (!noteBody) {
     fail("empty_note", "Task note body cannot be empty.");
   }
   const timestamp = (options.now ?? new Date()).toISOString();
   const authorLine = options.author ? `\nAuthor: ${options.author}` : "";
-  const note = `\n\n---\n\n### Note - ${timestamp}${authorLine}\n\n${noteBody}\n`;
+  const noteHeading = options.heading ?? "Note";
+  const note = `\n\n---\n\n### ${noteHeading} - ${timestamp}${authorLine}\n\n${noteBody}\n`;
   await fs.appendFile(resolveWorkspacePath(root, relativePath), note, "utf8");
 }
 

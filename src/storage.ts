@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { AppError, fail } from "./errors.js";
 import { createInitialData, sdlcDataSchema, type SdlcData } from "./types.js";
@@ -90,12 +91,90 @@ export async function loadOrCreateWorkspace(startDir: string): Promise<Workspace
   return initWorkspace(startDir);
 }
 
+export async function withWorkspaceLock<T>(
+  startDir: string,
+  callback: () => Promise<T>,
+  options: { timeoutMs?: number; staleMs?: number } = {}
+): Promise<T> {
+  const root = (await findWorkspaceRoot(startDir)) ?? path.resolve(startDir);
+  const paths = workspacePaths(root);
+  await fs.mkdir(paths.sdlcDir, { recursive: true });
+  const lockDir = path.join(paths.sdlcDir, "lock");
+  const token = await acquireLock(lockDir, options);
+  try {
+    return await callback();
+  } finally {
+    await releaseLock(lockDir, token);
+  }
+}
+
 export async function writeData(root: string, data: SdlcData): Promise<void> {
   const paths = workspacePaths(root);
   await fs.mkdir(paths.sdlcDir, { recursive: true });
   const tempPath = `${paths.dataPath}.${process.pid}.${Date.now()}.tmp`;
   await fs.writeFile(tempPath, `${stableStringifyData(data)}\n`, "utf8");
   await fs.rename(tempPath, paths.dataPath);
+}
+
+async function acquireLock(lockDir: string, options: { timeoutMs?: number; staleMs?: number }): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const staleMs = options.staleMs ?? 120_000;
+  const started = Date.now();
+  const token = randomUUID();
+  while (true) {
+    try {
+      await fs.mkdir(lockDir);
+      await fs.writeFile(
+        path.join(lockDir, "owner.json"),
+        `${JSON.stringify({ token, pid: process.pid, startedAt: new Date().toISOString() }, null, 2)}\n`,
+        "utf8"
+      );
+      return token;
+    } catch (error) {
+      if (!isFileExistsError(error)) throw error;
+      if (await removeIfStale(lockDir, staleMs)) continue;
+      if (Date.now() - started >= timeoutMs) {
+        throw new AppError("workspace_locked", `Timed out waiting for SDLC workspace lock at ${lockDir}`);
+      }
+      await delay(50);
+    }
+  }
+}
+
+async function removeIfStale(lockDir: string, staleMs: number): Promise<boolean> {
+  try {
+    const stat = await fs.stat(lockDir);
+    if (Date.now() - stat.mtimeMs < staleMs) return false;
+    await fs.rm(lockDir, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    if (isNotFoundError(error)) return true;
+    return false;
+  }
+}
+
+async function releaseLock(lockDir: string, token: string): Promise<void> {
+  try {
+    const raw = await fs.readFile(path.join(lockDir, "owner.json"), "utf8");
+    const owner = JSON.parse(raw) as { token?: string };
+    if (owner.token !== token) return;
+  } catch (error) {
+    if (isNotFoundError(error)) return;
+    return;
+  }
+  await fs.rm(lockDir, { recursive: true, force: true });
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isFileExistsError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && error.code === "EEXIST");
+}
+
+function isNotFoundError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
 }
 
 export function stableStringifyData(data: SdlcData): string {

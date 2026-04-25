@@ -10,17 +10,22 @@ export function generatePrompt(result: NextResult): string {
     `Epic: ${item.epicId}`,
     item.type === "task" && item.storyId ? `Story: ${item.storyId}` : undefined,
     `Status: ${item.status}`,
+    item.type === "task" ? `Complexity: ${item.complexity ?? "medium"}` : undefined,
     "",
     "Context files:",
     `- Epic requirements: ${context.files.requirements}`,
     `- Epic design: ${context.files.design}`,
+    context.files.epicContext ? `- Epic shared context: ${context.files.epicContext}` : undefined,
     context.files.spec ? `- Story spec: ${context.files.spec}` : undefined,
+    context.files.storyContext ? `- Story shared context: ${context.files.storyContext}` : undefined,
     context.files.task ? `- Task: ${context.files.task}` : undefined,
     "",
     "Rules:",
     "- Keep the work scoped to this item.",
     "- If you find valid additional work, create a new SDLC task instead of expanding this one.",
-    "- Use relevant Codex skills, repo conventions, and existing tests when applicable.",
+    "- Prefer medium-sized tasks that deliver coherent implementation chunks; avoid splitting work into tiny mechanical steps.",
+    "- Use relevant agent skills, repo conventions, and existing tests when applicable.",
+    "- Add durable discoveries that future related tasks need with `sdlc context note`.",
     "- For SDLC command guidance, run `sdlc --plain agent help`.",
     "- Preserve unrelated user changes.",
     "",
@@ -28,8 +33,11 @@ export function generatePrompt(result: NextResult): string {
     "- `sdlc next --epic <id>`: inspect the next eligible story or task.",
     "- `sdlc task status <task-id> <status>`: update task workflow state.",
     "- `sdlc task note <task-id> <text>`: append implementation or review notes to task.md.",
+    "- `sdlc context note --epic <epic-id> <text>`: append cross-story context to the epic context file.",
+    "- `sdlc context note --story <story-id> <text>`: append context shared by tasks in a story.",
     "- `sdlc task create --story <story-id> <title>`: create follow-up work under a story.",
     "- `sdlc task create --epic <epic-id> <title>`: create follow-up work directly under an epic.",
+    "- Use `--complexity low|medium|high` when creating or updating tasks.",
     "- `sdlc validate`: verify SDLC metadata and document references.",
     "",
     actionInstructions(item.action)
@@ -46,10 +54,12 @@ function actionInstructions(action: WorkAction): string {
         "2. Deeply analyze the technical work needed for this story.",
         "3. Expand the story spec into a complete technical specification.",
         "4. Create implementation tasks under the story with focused task.md files.",
-        "5. Add dependencies between new tasks when ordering matters.",
-        "6. Move the story to in-progress.",
-        "7. Clear activeRun in .sdlc/data.json before committing.",
-        "8. Commit the story specification, task Markdown files, and .sdlc/data.json.",
+        "5. Size tasks as medium-or-larger coherent chunks of implementation work; do not create tiny tasks for obvious substeps.",
+        "6. It is fine to create only one task when the story is small enough to implement and review as one unit.",
+        "7. Assign each task a complexity rating with `--complexity low|medium|high`.",
+        "8. Add dependencies between new tasks when ordering matters.",
+        "9. Move the story to in-progress.",
+        "10. Leave changes uncommitted; sdlc will clear activeRun and commit after validating the result.",
         "Do not implement the tasks you create."
       ].join("\n");
     case "implement-task":
@@ -71,8 +81,7 @@ function actionInstructions(action: WorkAction): string {
         "3. Append review notes to task.md.",
         "4. If high-priority feedback exists, move the task to change-requested and leave work uncommitted.",
         "5. If no high-priority feedback exists, move the task to done.",
-        "6. For approval, clear activeRun in .sdlc/data.json before committing.",
-        "7. Commit the implementation, task Markdown update, and .sdlc/data.json only when approving."
+        "6. Leave changes uncommitted; sdlc will clear activeRun and commit only when approving."
       ].join("\n");
     case "address-review":
       return [
@@ -84,8 +93,7 @@ function actionInstructions(action: WorkAction): string {
         "5. Create follow-up tasks for valid out-of-scope work.",
         "6. Run relevant verification.",
         "7. Move the task to done.",
-        "8. Clear activeRun in .sdlc/data.json before committing.",
-        "9. Commit the final implementation, task Markdown update, and .sdlc/data.json."
+        "8. Leave changes uncommitted; sdlc will clear activeRun and commit after validating the result."
       ].join("\n");
   }
 }
