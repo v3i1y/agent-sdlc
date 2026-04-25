@@ -15,6 +15,8 @@ describe("sdlc config", () => {
     expect(loaded.files).toEqual([]);
     expect(loaded.config.agent.tool).toBe("codex");
     expect(loaded.config.agent.stages["specify-story"].reasoning).toBe("xhigh");
+    expect(loaded.config.agent.recovery.retry.enabled).toBe(true);
+    expect(loaded.config.agent.recovery.escalation).toMatchObject({ enabled: true, reasoning: "xhigh" });
   });
 
   it("applies home config before project config and replaces arrays", async () => {
@@ -58,6 +60,36 @@ describe("sdlc config", () => {
     });
   });
 
+  it("loads recovery escalation overrides", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["init"], cwd);
+    await fs.writeFile(
+      path.join(cwd, ".sdlcrc.yml"),
+      `agent:
+  recovery:
+    retry:
+      enabled: false
+    escalation:
+      tool: opencode
+      reasoning: high
+      model: openrouter/example/model
+      agent: build
+`,
+      "utf8"
+    );
+
+    const loaded = await loadSdlcConfig(cwd, { homeDir: await tempHome() });
+
+    expect(loaded.config.agent.recovery.retry.enabled).toBe(false);
+    expect(loaded.config.agent.recovery.escalation).toMatchObject({
+      enabled: true,
+      tool: "opencode",
+      reasoning: "high",
+      model: "openrouter/example/model",
+      agent: "build"
+    });
+  });
+
   it("prefers .yml over .yaml at the same level", async () => {
     const cwd = await tempRepo();
     const home = await tempHome();
@@ -81,6 +113,28 @@ describe("sdlc config", () => {
 
     expect(shown.config.agent.tool).toBe("opencode");
     expect(shown.files).toContain(path.join(cwd, ".sdlcrc.yml"));
+  });
+
+  it("accepts legacy variant as a reasoning alias and omits it from resolved config", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["init"], cwd);
+    await fs.writeFile(
+      path.join(cwd, ".sdlcrc.yml"),
+      `agent:
+  stages:
+    specify-story:
+      variant: max
+    review-task:
+      variant: minimal
+`,
+      "utf8"
+    );
+
+    const loaded = await loadSdlcConfig(cwd, { homeDir: await tempHome() });
+
+    expect(loaded.config.agent.stages["specify-story"].reasoning).toBe("xhigh");
+    expect(loaded.config.agent.stages["review-task"].reasoning).toBe("low");
+    expect(loaded.config.agent.stages["specify-story"]).not.toHaveProperty("variant");
   });
 
   it("rejects invalid config keys", async () => {

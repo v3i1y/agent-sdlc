@@ -4,15 +4,16 @@ import path from "node:path";
 import { execa } from "execa";
 import {
   activeRunSession,
+  agentToolFor,
   buildAgentInvocation,
   buildAgentRuntimeConfig,
   parseAgentSession,
   type AgentRuntimeConfig,
   type AgentSession
 } from "./agentProviders.js";
-import { loadSdlcConfig } from "./config.js";
-import { AppError, fail } from "./errors.js";
-import { generatePrompt } from "./prompt.js";
+import { loadSdlcConfig, type SdlcConfig, type StageConfig } from "./config.js";
+import { AppError, fail, isAppError } from "./errors.js";
+import { generatePromptWithContext } from "./prompt.js";
 import { SdlcService } from "./domain.js";
 import type { NextResult } from "./types.js";
 
@@ -31,6 +32,7 @@ export type StartEvent =
   | { type: "no-work"; epicId: number; iterations: number }
   | { type: "prompt"; iteration: number; work: NextResult["item"]; prompt: string }
   | { type: "agent-start"; iteration: number; work: NextResult["item"]; command: string[]; agentConfig: AgentRuntimeConfig; resumedSession?: AgentSession }
+  | { type: "agent-recovery"; iteration: number; work: NextResult["item"]; mode: "retry" | "escalation"; reason: string; prompt?: string }
   | { type: "run-log"; iteration: number; work: NextResult["item"]; dir: string; prompt: string; events: string; agentConfig: AgentRuntimeConfig }
   | { type: "agent-session"; iteration: number; work: NextResult["item"]; session: AgentSession }
   | { type: "agent-output"; iteration: number; work: NextResult["item"]; tool: AgentSession["tool"]; stream: "stdout" | "stderr"; line: string }
@@ -55,7 +57,7 @@ export async function startLoop(service: SdlcService, options: StartOptions): Pr
       break;
     }
 
-    const prompt = generatePrompt(next);
+    const prompt = await generatePromptWithContext(next, root);
     if (isCompletedActiveRun(next)) {
       await finalizeCompletedWork(service, next, root, events, options, iteration);
       if (options.once) break;
@@ -76,8 +78,9 @@ export async function startLoop(service: SdlcService, options: StartOptions): Pr
     if (!shouldClaim) {
       await service.setActiveRun(next.item);
     }
-    const resumedSession = options.newThread ? undefined : activeRunSession(next.activeRun, config.agent.tool);
-    const invocation = buildAgentInvocation(config, root, prompt, next.item, resumedSession);
+    const tool = agentToolFor(config, next.item);
+    let currentSession = options.newThread ? undefined : activeRunSession(next.activeRun, tool);
+    const invocation = buildAgentInvocation(config, root, prompt, next.item, currentSession);
     const agentConfig = buildAgentRuntimeConfig(config, root, invocation);
     const runLog = logRuns ? await createRunLog(root, options.epicId, iteration, next, prompt, agentConfig.command, agentConfig) : null;
     if (runLog) {
@@ -91,34 +94,75 @@ export async function startLoop(service: SdlcService, options: StartOptions): Pr
         agentConfig
       });
     }
-    const beforeFiles = await gitFileChanges(root);
-    push(events, options, { type: "agent-start", iteration, work: next.item, command: agentConfig.command, agentConfig, resumedSession });
-    const result = await runAgent(invocation.command, root, invocation.stdin, config.agent.tool, (event) => {
-      void runLog?.append(event);
-      push(events, options, { ...event, iteration, work: next.item });
+    const firstAttempt = await runAgentAttempt({
+      config,
+      root,
+      prompt,
+      next,
+      service,
+      events,
+      options,
+      iteration,
+      runLog,
+      resumedSession: currentSession
     });
-    if (result.session) {
-      await service.setActiveRunAgentSession(result.session);
-    }
-    push(events, options, { type: "agent-complete", iteration, work: next.item, tool: config.agent.tool, exitCode: result.exitCode });
-    await runLog?.append({ type: "agent-complete", exitCode: result.exitCode, signal: result.signal, session: result.session });
-    const afterFiles = await gitFileChanges(root);
-    const changed = changedSince(beforeFiles, afterFiles);
-    if (changed.length > 0) {
-      push(events, options, { type: "file-changes", iteration, work: next.item, files: changed });
-      await runLog?.append({ type: "file-changes", files: changed });
-    }
-    if (result.signal === "SIGINT" || result.signal === "SIGTERM") {
-      push(events, options, { type: "interrupted", iteration, work: next.item, session: result.session });
-      throw new AppError("agent_interrupted", "Agent was interrupted. Re-run `sdlc start --epic <id>` to resume the saved active run.", {
-        details: { session: result.session }
+    currentSession = firstAttempt.session ?? currentSession;
+
+    let completionError = await tryFinalizeCompletedWork(service, next, root, events, options, iteration);
+    if (completionError && config.agent.recovery.retry.enabled) {
+      const retryPrompt = buildRecoveryPrompt(next, prompt, completionError.message, "retry");
+      const promptPath = await writeRecoveryPrompt(root, runLog, "retry", retryPrompt);
+      push(events, options, { type: "agent-recovery", iteration, work: next.item, mode: "retry", reason: completionError.message, prompt: promptPath });
+      await runLog?.append({ type: "agent-recovery", mode: "retry", reason: completionError.message, prompt: promptPath });
+      const retryAttempt = await runAgentAttempt({
+        config,
+        root,
+        prompt: retryPrompt,
+        next,
+        service,
+        events,
+        options,
+        iteration,
+        runLog,
+        resumedSession: currentSession
       });
-    }
-    if (result.exitCode !== 0) {
-      throw new AppError("agent_failed", `${config.agent.tool} exited with code ${result.exitCode}`, { details: result.output });
+      currentSession = retryAttempt.session ?? currentSession;
+      completionError = await tryFinalizeCompletedWork(service, next, root, events, options, iteration);
     }
 
-    await finalizeCompletedWork(service, next, root, events, options, iteration);
+    if (completionError && config.agent.recovery.escalation.enabled) {
+      const escalationStage = escalationStageFor(config, next.item);
+      const escalationTool = escalationStage.tool ?? config.agent.tool;
+      const escalationSession = currentSession?.tool === escalationTool ? currentSession : undefined;
+      const escalationPrompt = buildRecoveryPrompt(next, prompt, completionError.message, "escalation");
+      const promptPath = await writeRecoveryPrompt(root, runLog, "escalation", escalationPrompt);
+      push(events, options, {
+        type: "agent-recovery",
+        iteration,
+        work: next.item,
+        mode: "escalation",
+        reason: completionError.message,
+        prompt: promptPath
+      });
+      await runLog?.append({ type: "agent-recovery", mode: "escalation", reason: completionError.message, prompt: promptPath });
+      const escalationAttempt = await runAgentAttempt({
+        config,
+        root,
+        prompt: escalationPrompt,
+        next,
+        service,
+        events,
+        options,
+        iteration,
+        runLog,
+        resumedSession: escalationSession,
+        stageOverride: escalationStage
+      });
+      currentSession = escalationAttempt.session ?? currentSession;
+      completionError = await tryFinalizeCompletedWork(service, next, root, events, options, iteration);
+    }
+
+    if (completionError) throw completionError;
 
     if (options.once) break;
   }
@@ -144,6 +188,72 @@ type RunLog = {
   eventsPath: string;
   append: (event: unknown) => Promise<void>;
 };
+
+type AgentAttempt = {
+  config: SdlcConfig;
+  root: string;
+  prompt: string;
+  next: NextResult;
+  service: SdlcService;
+  events: StartEvent[];
+  options: StartOptions;
+  iteration: number;
+  runLog: RunLog | null;
+  resumedSession?: AgentSession;
+  stageOverride?: StageConfig;
+};
+
+async function runAgentAttempt(attempt: AgentAttempt): Promise<{ session?: AgentSession }> {
+  const invocation = buildAgentInvocation(
+    attempt.config,
+    attempt.root,
+    attempt.prompt,
+    attempt.next.item,
+    attempt.resumedSession,
+    attempt.stageOverride ? { stage: attempt.stageOverride } : undefined
+  );
+  const agentConfig = buildAgentRuntimeConfig(attempt.config, attempt.root, invocation);
+  const beforeFiles = await gitFileChanges(attempt.root);
+  push(attempt.events, attempt.options, {
+    type: "agent-start",
+    iteration: attempt.iteration,
+    work: attempt.next.item,
+    command: agentConfig.command,
+    agentConfig,
+    resumedSession: attempt.resumedSession
+  });
+  const result = await runAgent(invocation.command, attempt.root, invocation.stdin, invocation.tool, (event) => {
+    void attempt.runLog?.append(event);
+    push(attempt.events, attempt.options, { ...event, iteration: attempt.iteration, work: attempt.next.item });
+  });
+  if (result.session) {
+    await attempt.service.setActiveRunAgentSession(result.session);
+  }
+  push(attempt.events, attempt.options, {
+    type: "agent-complete",
+    iteration: attempt.iteration,
+    work: attempt.next.item,
+    tool: invocation.tool,
+    exitCode: result.exitCode
+  });
+  await attempt.runLog?.append({ type: "agent-complete", exitCode: result.exitCode, signal: result.signal, session: result.session });
+  const afterFiles = await gitFileChanges(attempt.root);
+  const changed = changedSince(beforeFiles, afterFiles);
+  if (changed.length > 0) {
+    push(attempt.events, attempt.options, { type: "file-changes", iteration: attempt.iteration, work: attempt.next.item, files: changed });
+    await attempt.runLog?.append({ type: "file-changes", files: changed });
+  }
+  if (result.signal === "SIGINT" || result.signal === "SIGTERM") {
+    push(attempt.events, attempt.options, { type: "interrupted", iteration: attempt.iteration, work: attempt.next.item, session: result.session });
+    throw new AppError("agent_interrupted", "Agent was interrupted. Re-run `sdlc start --epic <id>` to resume the saved active run.", {
+      details: { session: result.session }
+    });
+  }
+  if (result.exitCode !== 0) {
+    throw new AppError("agent_failed", `${invocation.tool} exited with code ${result.exitCode}`, { details: result.output });
+  }
+  return { session: result.session };
+}
 
 async function runAgent(
   command: string[],
@@ -243,8 +353,18 @@ async function assertExpectedCompletion(service: SdlcService, result: NextResult
   }
   if (result.item.action === "address-review") {
     const status = await currentTaskStatus(service, result.item.id, result.item.epicId);
+    if (status !== "addressed-feedback") {
+      fail("unexpected_agent_result", "Change-request agent must move the task to addressed-feedback.");
+    }
+    if (!(await service.isGitDirty(root))) {
+      fail("unexpected_agent_result", "Change-request agent must leave uncommitted changes for addressed-feedback review.");
+    }
+    return { clearActiveRun: false, commit: false };
+  }
+  if (result.item.action === "review-addressed-feedback") {
+    const status = await currentTaskStatus(service, result.item.id, result.item.epicId);
     if (status !== "done") {
-      fail("unexpected_agent_result", "Change-request agent must move the task to done.");
+      fail("unexpected_agent_result", "Addressed-feedback reviewer must move the task to done.");
     }
     return { clearActiveRun: true, commit: true };
   }
@@ -260,10 +380,15 @@ async function finalizeCompletedWork(
   iteration: number
 ): Promise<void> {
   const completion = await assertExpectedCompletion(service, next, root);
+  if (!completion.commit) {
+    if (completion.clearActiveRun) {
+      await service.clearActiveRun();
+    }
+    return;
+  }
   if (completion.clearActiveRun) {
     await service.clearActiveRun();
   }
-  if (!completion.commit) return;
 
   const message = commitMessage(next);
   const committed = await commitIfDirty(root, message);
@@ -275,11 +400,91 @@ async function finalizeCompletedWork(
   }
 }
 
+async function tryFinalizeCompletedWork(
+  service: SdlcService,
+  next: NextResult,
+  root: string,
+  events: StartEvent[],
+  options: StartOptions,
+  iteration: number
+): Promise<AppError | null> {
+  try {
+    await finalizeCompletedWork(service, next, root, events, options, iteration);
+    return null;
+  } catch (error) {
+    if (isAppError(error) && error.code === "unexpected_agent_result") return error;
+    throw error;
+  }
+}
+
+function escalationStageFor(config: SdlcConfig, item: NextResult["item"]): StageConfig {
+  const { enabled: _enabled, ...escalation } = config.agent.recovery.escalation;
+  return {
+    ...config.agent.stages[item.action],
+    ...escalation
+  };
+}
+
+function buildRecoveryPrompt(result: NextResult, originalPrompt: string, reason: string, mode: "retry" | "escalation"): string {
+  const heading = mode === "retry" ? "SDLC Recovery Prompt" : "SDLC Escalation Prompt";
+  const role =
+    mode === "retry"
+      ? "Resume the same agent session and correct only the missing SDLC completion contract."
+      : "You are the escalation agent for a previous run that could not satisfy the SDLC completion contract.";
+  return `# ${heading}
+
+${role}
+
+The previous agent command exited successfully, but \`sdlc start\` cannot advance this item yet.
+
+## Failed Constraint
+
+${reason}
+
+## Work Item
+
+- Type: ${result.item.type}
+- ID: ${result.item.id}
+- Action: ${result.item.action}
+- Title: ${result.item.title}
+
+## Required Outcome
+
+${completionContract(result)}
+
+Stay within the original task scope. If you discover unrelated work, create a new SDLC task instead of expanding this one. Do not undo valid work from the previous attempt.
+
+## Original Prompt
+
+${originalPrompt}
+`;
+}
+
+function completionContract(result: NextResult): string {
+  if (result.item.action === "implement-task") {
+    return "- Complete the implementation work.\n- Run relevant verification.\n- Move the task to `to-be-reviewed`.\n- Leave implementation changes uncommitted for the review agent.";
+  }
+  if (result.item.action === "specify-story") {
+    return "- Write the story specification.\n- Create medium-or-larger implementation tasks.\n- Move the story to `in-progress`.\n- Leave changes for `sdlc start` to commit.";
+  }
+  if (result.item.action === "review-task") {
+    return "- Review the uncommitted implementation changes.\n- Add review notes to the task markdown.\n- Move the task to `done` if approved, or `change-requested` if high-priority feedback remains.\n- Leave approved changes for `sdlc start` to commit.";
+  }
+  if (result.item.action === "address-review") {
+    return "- Address or explicitly reject the review feedback in the task markdown.\n- Run relevant verification.\n- Move the task to `addressed-feedback`.\n- Leave changes uncommitted for addressed-feedback review.";
+  }
+  if (result.item.action === "review-addressed-feedback") {
+    return "- Re-review the addressed concerns.\n- If problems remain, fix them yourself within scope instead of starting another change-request loop.\n- Run relevant verification.\n- Move the task to `done`.\n- Leave changes for `sdlc start` to commit.";
+  }
+  return "- Satisfy the SDLC completion contract for this item.";
+}
+
 function isCompletedActiveRun(result: NextResult): boolean {
   if (!result.activeRun) return false;
   if (result.item.action === "specify-story") return result.item.status === "in-progress";
   if (result.item.action === "review-task") return result.item.status === "done";
-  if (result.item.action === "address-review") return result.item.status === "done";
+  if (result.item.action === "address-review") return result.item.status === "addressed-feedback";
+  if (result.item.action === "review-addressed-feedback") return result.item.status === "done";
   return false;
 }
 
@@ -308,6 +513,7 @@ function commitMessage(result: NextResult): string {
   if (result.item.action === "specify-story") return `Specify story ${result.item.id}: ${title}`;
   if (result.item.action === "review-task") return `Complete task ${result.item.id}: ${title}`;
   if (result.item.action === "address-review") return `Address review for task ${result.item.id}: ${title}`;
+  if (result.item.action === "review-addressed-feedback") return `Complete addressed review for task ${result.item.id}: ${title}`;
   return `Update ${result.item.type} ${result.item.id}: ${title}`;
 }
 
@@ -315,6 +521,7 @@ function commitActionLabel(result: NextResult): string {
   if (result.item.action === "specify-story") return "Story specification";
   if (result.item.action === "review-task") return "Review approval";
   if (result.item.action === "address-review") return "Change-request resolution";
+  if (result.item.action === "review-addressed-feedback") return "Addressed-feedback review";
   return "SDLC action";
 }
 
@@ -370,6 +577,13 @@ async function createRunLog(
       await fs.appendFile(eventsPath, `${JSON.stringify({ ts: new Date().toISOString(), ...asRecord(event) })}\n`, "utf8");
     }
   };
+}
+
+async function writeRecoveryPrompt(root: string, runLog: RunLog | null, mode: "retry" | "escalation", prompt: string): Promise<string | undefined> {
+  if (!runLog) return undefined;
+  const filePath = path.join(root, runLog.dir, `${mode}-prompt.md`);
+  await fs.writeFile(filePath, prompt, "utf8");
+  return path.relative(root, filePath).split(path.sep).join("/");
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

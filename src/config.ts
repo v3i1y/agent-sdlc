@@ -13,11 +13,11 @@ export type AgentTool = (typeof agentTools)[number];
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
 
 export type StageConfig = {
+  tool?: AgentTool | null;
   reasoning?: ReasoningEffort | null;
   reasoningByComplexity?: Partial<Record<TaskComplexity, ReasoningEffort>>;
   model?: string | null;
   agent?: string | null;
-  variant?: string | null;
 };
 
 export type SdlcConfig = {
@@ -27,6 +27,14 @@ export type SdlcConfig = {
     args: string[];
     danger: boolean;
     logRuns: boolean;
+    recovery: {
+      retry: {
+        enabled: boolean;
+      };
+      escalation: StageConfig & {
+        enabled: boolean;
+      };
+    };
     stages: Record<WorkAction, StageConfig>;
   };
 };
@@ -38,6 +46,7 @@ export type LoadedSdlcConfig = {
 
 const stageConfigSchema = z
   .object({
+    tool: z.enum(agentTools).nullable().optional(),
     reasoning: z.enum(reasoningEfforts).nullable().optional(),
     reasoningByComplexity: z
       .object({
@@ -47,8 +56,25 @@ const stageConfigSchema = z
       })
       .optional(),
     model: z.string().min(1).nullable().optional(),
-    agent: z.string().min(1).nullable().optional(),
+    agent: z.string().min(1).nullable().optional()
+  })
+  .strict();
+
+const inputStageConfigSchema = stageConfigSchema
+  .extend({
     variant: z.string().min(1).nullable().optional()
+  })
+  .strict();
+
+const recoveryEscalationSchema = stageConfigSchema
+  .extend({
+    enabled: z.boolean()
+  })
+  .strict();
+
+const inputRecoveryEscalationSchema = inputStageConfigSchema
+  .extend({
+    enabled: z.boolean().optional()
   })
   .strict();
 
@@ -61,12 +87,25 @@ const partialConfigSchema = z
         args: z.array(z.string()).optional(),
         danger: z.boolean().optional(),
         logRuns: z.boolean().optional(),
+        recovery: z
+          .object({
+            retry: z
+              .object({
+                enabled: z.boolean().optional()
+              })
+              .strict()
+              .optional(),
+            escalation: inputRecoveryEscalationSchema.optional()
+          })
+          .strict()
+          .optional(),
         stages: z
           .object({
-            "specify-story": stageConfigSchema.optional(),
-            "implement-task": stageConfigSchema.optional(),
-            "review-task": stageConfigSchema.optional(),
-            "address-review": stageConfigSchema.optional()
+            "specify-story": inputStageConfigSchema.optional(),
+            "implement-task": inputStageConfigSchema.optional(),
+            "review-task": inputStageConfigSchema.optional(),
+            "address-review": inputStageConfigSchema.optional(),
+            "review-addressed-feedback": inputStageConfigSchema.optional()
           })
           .strict()
           .optional()
@@ -83,11 +122,18 @@ const resolvedConfigSchema = z.object({
     args: z.array(z.string()),
     danger: z.boolean(),
     logRuns: z.boolean(),
+    recovery: z.object({
+      retry: z.object({
+        enabled: z.boolean()
+      }),
+      escalation: recoveryEscalationSchema
+    }),
     stages: z.object({
       "specify-story": stageConfigSchema,
       "implement-task": stageConfigSchema,
       "review-task": stageConfigSchema,
-      "address-review": stageConfigSchema
+      "address-review": stageConfigSchema,
+      "review-addressed-feedback": stageConfigSchema
     })
   })
 });
@@ -99,38 +145,56 @@ export const defaultSdlcConfig: SdlcConfig = {
     args: [],
     danger: false,
     logRuns: true,
-    stages: {
-      "specify-story": {
+    recovery: {
+      retry: {
+        enabled: true
+      },
+      escalation: {
+        enabled: true,
+        tool: null,
         reasoning: "xhigh",
         model: null,
-        agent: null,
-        variant: null
+        agent: null
+      }
+    },
+    stages: {
+      "specify-story": {
+        tool: null,
+        reasoning: "xhigh",
+        model: null,
+        agent: null
       },
       "implement-task": {
+        tool: null,
         reasoningByComplexity: {
           low: "low",
           medium: "medium",
           high: "high"
         },
         model: null,
-        agent: null,
-        variant: null
+        agent: null
       },
       "review-task": {
+        tool: null,
         reasoning: "medium",
         model: null,
-        agent: null,
-        variant: null
+        agent: null
       },
       "address-review": {
+        tool: null,
         reasoningByComplexity: {
           low: "low",
           medium: "medium",
           high: "high"
         },
         model: null,
-        agent: null,
-        variant: null
+        agent: null
+      },
+      "review-addressed-feedback": {
+        tool: null,
+        reasoning: "medium",
+        model: null,
+        agent: null
       }
     }
   }
@@ -191,7 +255,32 @@ async function readConfigFile(filePath: string): Promise<unknown> {
   if (!result.success) {
     throw new AppError("invalid_config", `${filePath} does not match the SDLC config schema`, { details: result.error.flatten() });
   }
-  return result.data;
+  return normalizeLegacyVariants(result.data);
+}
+
+function normalizeLegacyVariants(value: unknown): unknown {
+  if (!isPlainObject(value)) return value;
+  const cloned = clone(value);
+  if (!isPlainObject(cloned.agent)) return cloned;
+  const stages = isPlainObject(cloned.agent.stages) ? Object.values(cloned.agent.stages) : [];
+  const recoveryEscalation =
+    isPlainObject(cloned.agent.recovery) && isPlainObject(cloned.agent.recovery.escalation) ? [cloned.agent.recovery.escalation] : [];
+  for (const stage of [...stages, ...recoveryEscalation]) {
+    if (!isPlainObject(stage) || !("variant" in stage)) continue;
+    const variant = typeof stage.variant === "string" ? stage.variant : null;
+    if (!stage.reasoning && variant) {
+      stage.reasoning = reasoningFromLegacyVariant(variant);
+    }
+    delete stage.variant;
+  }
+  return cloned;
+}
+
+function reasoningFromLegacyVariant(variant: string): ReasoningEffort {
+  if (variant === "minimal") return "low";
+  if (variant === "max") return "xhigh";
+  if (reasoningEfforts.includes(variant as ReasoningEffort)) return variant as ReasoningEffort;
+  return "medium";
 }
 
 function deepMerge(base: unknown, override: unknown): unknown {

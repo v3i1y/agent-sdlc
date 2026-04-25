@@ -213,6 +213,7 @@ type TaskStatus =
   | "in-progress"
   | "to-be-reviewed"
   | "change-requested"
+  | "addressed-feedback"
   | "done"
   | "cancelled";
 ```
@@ -614,7 +615,7 @@ Returns the next eligible task from the backlog. This is a task-only convenience
 
 Default behavior:
 
-- Only tasks with status `open`, `to-be-reviewed`, or `change-requested` are eligible.
+- Only tasks with status `open`, `to-be-reviewed`, `change-requested`, or `addressed-feedback` are eligible.
 - Tasks must have all dependencies satisfied.
 - Tasks under cancelled epics or stories are not eligible.
 - The command should print enough context for an agent to begin work, including file paths for the epic requirements, epic design, task document, and story specification when the task belongs to a story.
@@ -643,8 +644,10 @@ in-progress -> cancelled
 to-be-reviewed -> done
 to-be-reviewed -> change-requested
 change-requested -> in-progress
-change-requested -> done
+change-requested -> addressed-feedback
 change-requested -> cancelled
+addressed-feedback -> done
+addressed-feedback -> cancelled
 done -> change-requested
 cancelled -> open
 ```
@@ -765,14 +768,20 @@ After this point, the workflow can be automated with `sdlc start --epic <epic-id
 
 When `sdlc next --epic <epic-id>` returns an open story, the generated agent prompt should instruct the agent to:
 
-1. Read the epic requirements and design.
-2. Read the story's brief `spec.md`.
-3. Deeply analyze the technical work needed for the story.
-4. Replace or extend `spec.md` with a fully fleshed out technical specification.
-5. Create implementation tasks under the story.
-6. Add dependencies between the new tasks when order matters.
-7. Move the story to `in-progress`.
-8. Commit the story specification, task Markdown files, and `.sdlc/data.json`.
+1. Use the generated context packet for the epic requirements, epic design, story `spec.md`, and shared context files.
+2. Open referenced source files only when an excerpt is truncated, ambiguous, task-critical, or needs exact surrounding context.
+3. Inspect relevant code and tests before rewriting the story spec.
+4. Deeply analyze the technical work needed for the story.
+5. Replace or extend `spec.md` with a fully fleshed out technical specification.
+6. Include specification sections for goal, scope, current system context, requirements, technical approach, risks and edge cases, and verification.
+7. Make the specification implementation-ready by naming expected behavior, data or API contracts, affected files or modules, and acceptance criteria.
+8. Create implementation tasks under the story.
+9. Give each task a clear goal, relevant files or context, acceptance criteria, verification guidance, and `low`, `medium`, or `high` complexity.
+10. Size tasks as medium-or-larger coherent implementation chunks by default, while allowing a single task when the story is small enough to implement and review as one unit.
+11. Use `high` complexity only for tasks that need cross-module design, substantial uncertainty, or careful sequencing.
+12. Add dependencies between the new tasks when order matters.
+13. Move the story to `in-progress`.
+14. Commit the story specification, task Markdown files, and `.sdlc/data.json`.
 
 The story expansion agent should not implement the tasks it creates.
 
@@ -792,25 +801,27 @@ When the next item is an open task, the generated agent prompt should instruct t
    sdlc task status <task-id> in-progress
    ```
 
-3. Read the linked epic requirements, epic design, task document, and story specification when present.
+3. Use the generated context packet for the linked epic requirements, epic design, task document, story specification, and shared context. Open referenced source files only when an excerpt is truncated, ambiguous, task-critical, or needs exact surrounding context.
 
-4. Implement the task.
+4. When the task complexity is `high`, append an implementation plan to `task.md` before editing code. The plan should cover approach summary, files likely to change, step-by-step execution plan, verification plan, and risks or assumptions.
 
-5. Run verification commands listed in `task.md`.
+5. Implement the task.
 
-6. Add a note with implementation summary and verification results:
+6. Run verification commands listed in `task.md`.
+
+7. Add a note with implementation summary and verification results. If the implementation differs materially from the plan, explain why:
 
    ```bash
    sdlc task note <task-id> --file /tmp/task-note.md
    ```
 
-7. Mark the task for review:
+8. Mark the task for review:
 
    ```bash
    sdlc task status <task-id> to-be-reviewed
    ```
 
-8. Leave the implementation changes uncommitted for the review agent.
+9. Leave the implementation changes uncommitted for the review agent.
 
 The implementation agent should keep scope narrow. If it discovers related work outside the task's scope, it should create a new task instead of silently expanding the current task.
 
@@ -819,7 +830,7 @@ The implementation agent should keep scope narrow. If it discovers related work 
 When the next item is a `to-be-reviewed` task, the generated agent prompt should instruct the agent to:
 
 1. Review the uncommitted work left by the previous implementation agent.
-2. Read the epic requirements, epic design, task document, and story specification when present.
+2. Use the generated context packet for the epic requirements, epic design, task document, story specification, and shared context. Open referenced source files only when more source context is needed.
 3. Check whether the implementation satisfies the task.
 4. Run appropriate verification when practical.
 5. Append review notes to `task.md`.
@@ -832,7 +843,7 @@ Review agents should focus on correctness, regressions, missing tests, and scope
 
 When the next item is a `change-requested` task, the generated agent prompt should instruct the agent to:
 
-1. Read the review feedback appended to `task.md`.
+1. Use the generated context packet and review feedback appended to `task.md`.
 2. Apply the feedback when it is valid and in scope.
 3. Reject feedback only when it is clearly incorrect, obsolete, contradictory, or outside the task's scope.
 4. When rejecting feedback, append a short rationale to `task.md`.
@@ -853,22 +864,27 @@ Every generated prompt should include:
 - The epic ID and title.
 - The selected work item type, ID, title, status, and required action.
 - Paths to relevant Markdown files.
+- A bounded context packet with excerpts from relevant Markdown files and line ranges for each excerpt.
+- Task complexity when the selected work item is a task.
 - Current dependency and blocked-by information.
 - The expected status transition.
 - The expected commit behavior.
 - A scope-control instruction: do not expand the task beyond its stated scope; create new tasks for newly discovered work.
 - An instruction to use relevant agent skills or local project conventions when applicable.
+- An instruction to treat the context packet as the starting point and avoid mechanically re-reading files unless more source context is needed.
+- Embedded `sdlc --plain agent help` output so command and workflow guidance is available without an extra tool call.
 
 Required prompt actions:
 
-- `specify-story`: For an open story. Write the full technical specification, create implementation tasks, update story status, and commit.
-- `implement-task`: For an open task. Implement the task, append implementation notes, move it to `to-be-reviewed`, and leave changes uncommitted.
+- `specify-story`: For an open story. Write the full technical specification, create implementation-ready tasks with acceptance criteria and verification guidance, update story status, and commit.
+- `implement-task`: For an open task. Implement the task, append implementation notes, move it to `to-be-reviewed`, and leave changes uncommitted. For `high` complexity tasks, first append a concise implementation plan to `task.md`.
 - `review-task`: For a `to-be-reviewed` task. Review uncommitted work, append review notes, then either move to `change-requested` or move to `done` and commit.
-- `address-review`: For a `change-requested` task. Apply or explicitly reject feedback, append rationale when needed, move to `done`, and commit.
+- `address-review`: For a `change-requested` task. Apply or explicitly reject feedback, append rationale when needed, move to `addressed-feedback`, and leave changes uncommitted.
+- `review-addressed-feedback`: For an `addressed-feedback` task. Re-review the addressed concerns. If problems remain, the reviewer fixes them directly within scope instead of opening another change-request loop, then moves the task to `done` and commits.
 
 Example prompt header:
 
-```text
+````text
 You are running inside an SDLC-managed repository.
 
 Work item: task 7
@@ -883,8 +899,30 @@ Context files:
 - Story spec: .sdlc/docs/epic-1/stories/story-3/spec.md
 - Task: .sdlc/docs/epic-1/stories/story-3/tasks/task-7.md
 
-Keep the implementation scoped to this task. If you find additional work, create a new SDLC task instead of expanding this one.
+## Context Packet
+
+Use this packet as starting context. Do not re-read these files mechanically; open the referenced files only when the excerpt is truncated, ambiguous, task-critical, or you need exact surrounding context.
+
+### Task
+`.sdlc/docs/epic-1/stories/story-3/tasks/task-7.md L1-40`
+
+```markdown
+# Implement persistence
+...
 ```
+
+## Embedded SDLC Agent Help
+
+SDLC Agent Help
+
+Principles:
+- Use the generated context packet as your starting point; open listed Markdown files when excerpts are truncated, ambiguous, task-critical, or need exact surrounding context.
+
+Commands:
+- sdlc next --epic <id>: Select the next eligible story or task for an epic.
+
+Keep the implementation scoped to this task. If you find additional work, create a new SDLC task instead of expanding this one.
+````
 
 ## Status Derivation
 
@@ -907,9 +945,10 @@ The automated agent loop assumes it runs inside a Git repository.
 - Open task implementation work should be left uncommitted for the review agent.
 - Review approval should commit the implementation and SDLC metadata.
 - Review rejection should leave changes uncommitted and move the task to `change-requested`.
-- Change-request handling should commit after applying or explicitly rejecting feedback.
+- Change-request handling should leave changes uncommitted and move the task to `addressed-feedback`.
+- Addressed-feedback review should commit after approving the addressed concerns or fixing remaining in-scope issues itself.
 - The loop should avoid starting unrelated open stories or tasks while the worktree has uncommitted implementation changes.
-- If uncommitted changes exist and no matching `to-be-reviewed` or `change-requested` task can be identified, `sdlc start` should stop and ask for human intervention.
+- If uncommitted changes exist and no matching `to-be-reviewed`, `change-requested`, or `addressed-feedback` task can be identified, `sdlc start` should stop and ask for human intervention.
 - Commits should include both code changes and relevant `.sdlc` file updates.
 
 ## File and JSON Write Safety

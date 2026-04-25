@@ -9,6 +9,10 @@ type StartEventLike = {
   dir?: string;
   prompt?: string;
   events?: string;
+  mode?: string;
+  work?: {
+    action?: string;
+  };
   agentConfig?: {
     reasoningEffort?: string;
     executionMode?: string;
@@ -77,6 +81,12 @@ describe("sdlc start automation", () => {
 
     const summary = await jsonRun<{ prompts: Array<{ prompt: string }> }>(["start", "--epic", "1", "--prompt-only"], cwd);
     expect(summary.prompts[0]?.prompt).toContain("Action: implement-task");
+    expect(summary.prompts[0]?.prompt).toContain("## Context Packet");
+    expect(summary.prompts[0]?.prompt).toContain("### Task");
+    expect(summary.prompts[0]?.prompt).toContain("Implement feature");
+    expect(summary.prompts[0]?.prompt).toContain("Do not re-read these files mechanically");
+    expect(summary.prompts[0]?.prompt).toContain("## Embedded SDLC Agent Help");
+    expect(summary.prompts[0]?.prompt).toContain("SDLC Agent Help");
   });
 
   it("stores the agent session id for a resumable implementation run", async () => {
@@ -97,6 +107,45 @@ describe("sdlc start automation", () => {
     expect(data.tasks["1"]?.status).toBe("to-be-reviewed");
     expect(data.activeRun?.agentSession).toEqual({ tool: "codex", sessionId: "fake-thread-1" });
     expect(data.activeRun?.codexThreadId).toBeUndefined();
+  });
+
+  it("retries the same agent session once when completion constraints are not met", async () => {
+    const cwd = await tempRepo();
+    const fakeCodex = await writeFakeConstraintCodex(cwd, "retry");
+    await writeSdlcConfig(cwd, "codex", fakeCodex);
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["task", "create", "--epic", "1", "Implement feature"], cwd);
+    await commitAll(cwd);
+
+    const events = await jsonRun<Array<StartEventLike>>(["start", "--epic", "1", "--once", "--events"], cwd);
+    const data = await readJson<{ activeRun: { agentSession?: { tool: string; sessionId: string } } | null; tasks: Record<string, { status: string }> }>(
+      path.join(cwd, ".sdlc/data.json")
+    );
+    const recoveries = events.filter((event) => event.type === "agent-recovery");
+    const starts = events.filter((event) => event.type === "agent-start");
+
+    expect(recoveries.map((event) => event.mode)).toEqual(["retry"]);
+    expect(starts[1]?.agentConfig?.resumedSession).toEqual({ tool: "codex", sessionId: "fake-thread-1" });
+    expect(data.tasks["1"]?.status).toBe("to-be-reviewed");
+    expect(data.activeRun?.agentSession).toEqual({ tool: "codex", sessionId: "fake-thread-1" });
+  });
+
+  it("escalates once after the same-session recovery still misses constraints", async () => {
+    const cwd = await tempRepo();
+    const fakeCodex = await writeFakeConstraintCodex(cwd, "escalation");
+    await writeSdlcConfig(cwd, "codex", fakeCodex);
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["task", "create", "--epic", "1", "Implement feature"], cwd);
+    await commitAll(cwd);
+
+    const events = await jsonRun<Array<StartEventLike>>(["start", "--epic", "1", "--once", "--events"], cwd);
+    const data = await readJson<{ tasks: Record<string, { status: string }> }>(path.join(cwd, ".sdlc/data.json"));
+    const recoveries = events.filter((event) => event.type === "agent-recovery");
+    const starts = events.filter((event) => event.type === "agent-start");
+
+    expect(recoveries.map((event) => event.mode)).toEqual(["retry", "escalation"]);
+    expect(starts.at(-1)?.agentConfig?.reasoningEffort).toBe("xhigh");
+    expect(data.tasks["1"]?.status).toBe("to-be-reviewed");
   });
 
   it("prints specific agent item details without truncating visible output", async () => {
@@ -152,6 +201,32 @@ describe("sdlc start automation", () => {
     expect(await gitStatus(cwd)).toBe("");
     const log = await execa("git", ["log", "--oneline"], { cwd });
     expect(log.stdout).toContain("Complete task 1: Implement feature");
+  });
+
+  it("re-reviews addressed feedback and lets the reviewer fix remaining issues", async () => {
+    const cwd = await tempRepo();
+    const fakeCodex = await writeFakeFeedbackCodex(cwd);
+    await writeSdlcConfig(cwd, "codex", fakeCodex);
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["task", "create", "--epic", "1", "Implement feature"], cwd);
+    await commitAll(cwd);
+
+    const events = await jsonRun<Array<StartEventLike>>(["start", "--epic", "1", "--events"], cwd);
+    const data = await readJson<{ activeRun: unknown; tasks: Record<string, { status: string }> }>(path.join(cwd, ".sdlc/data.json"));
+    const starts = events.filter((event) => event.type === "agent-start");
+
+    expect(starts.map((event) => event.work?.action)).toEqual([
+      "implement-task",
+      "review-task",
+      "address-review",
+      "review-addressed-feedback"
+    ]);
+    expect(data.tasks["1"]?.status).toBe("done");
+    expect(data.activeRun).toBeNull();
+    expect(await fs.readFile(path.join(cwd, "implementation.txt"), "utf8")).toContain("reviewer final fix");
+    expect(await gitStatus(cwd)).toBe("");
+    const log = await execa("git", ["log", "--oneline"], { cwd });
+    expect(log.stdout).toContain("Complete addressed review for task 1: Implement feature");
   });
 
   it("recovers and commits an already-approved active run left by an older crash", async () => {
@@ -241,6 +316,11 @@ describe("sdlc start automation", () => {
     expect(result.stderr).toContain("reasoning=high");
     expect(result.stderr).toContain("OpenCode visible reasoning");
     expect(result.stderr).toContain("OpenCode agent message");
+    expect(result.stderr).toMatch(/running command.*bash/s);
+    expect(result.stderr).toContain("Print from OpenCode tool");
+    expect(result.stderr).toContain("echo opencode-tool");
+    expect(result.stderr).toContain("command output");
+    expect(result.stderr).toContain("opencode-tool");
     expect(data.tasks["1"]?.status).toBe("to-be-reviewed");
     expect(data.activeRun?.agentSession).toEqual({ tool: "opencode", sessionId: "ses_fake_1" });
   });
@@ -257,31 +337,30 @@ async function writeSdlcConfig(cwd: string, tool: "codex" | "opencode", command:
   logRuns: true
   stages:
     specify-story:
+      tool: ${tool}
       reasoning: xhigh
       model: null
       agent: null
-      variant: null
     implement-task:
-      reasoningByComplexity:
-        low: low
-        medium: medium
-        high: high
+      tool: ${tool}
+      reasoning: ${tool === "opencode" ? "high" : "medium"}
       model: null
       agent: null
-      variant: null
     review-task:
+      tool: ${tool}
       reasoning: medium
       model: null
       agent: null
-      variant: null
     address-review:
-      reasoningByComplexity:
-        low: low
-        medium: medium
-        high: high
+      tool: ${tool}
+      reasoning: medium
       model: null
       agent: null
-      variant: null
+    review-addressed-feedback:
+      tool: ${tool}
+      reasoning: medium
+      model: null
+      agent: null
 `,
     "utf8"
   );
@@ -356,11 +435,114 @@ if (prompt.includes("Action: specify-story") || action === "specify-story") {
   data.tasks["1"].updatedAt = now;
   await writeData();
 } else if (prompt.includes("Action: address-review") || action === "address-review") {
+  data.tasks["1"].status = "addressed-feedback";
+  data.tasks["1"].updatedAt = now;
+  await writeData();
+} else if (prompt.includes("Action: review-addressed-feedback") || action === "review-addressed-feedback") {
   data.tasks["1"].status = "done";
   await writeData();
 }
 
 console.log(JSON.stringify({ ok: true }));
+`,
+    { mode: 0o755 }
+  );
+  await fs.chmod(fakeCodex, 0o755);
+  return fakeCodex;
+}
+
+async function writeFakeConstraintCodex(cwd: string, repairOn: "retry" | "escalation" | "never"): Promise<string> {
+  const binDir = path.join(cwd, "bin");
+  await fs.mkdir(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, `fake-constraint-${repairOn}.mjs`);
+  await fs.writeFile(
+    fakeCodex,
+    `#!/usr/bin/env node
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+const prompt = await new Promise((resolve) => {
+  let value = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => value += chunk);
+  process.stdin.on("end", () => resolve(value));
+});
+
+const dataPath = path.join(process.cwd(), ".sdlc", "data.json");
+const data = JSON.parse(await fs.readFile(dataPath, "utf8"));
+const now = "2026-01-01T00:00:00.000Z";
+console.log(JSON.stringify({ type: "thread.started", thread_id: "fake-thread-1" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "constraint test agent" } }));
+
+if (prompt.includes("Action: implement-task") || prompt.includes("SDLC Recovery Prompt") || prompt.includes("SDLC Escalation Prompt")) {
+  await fs.writeFile(path.join(process.cwd(), "implementation.txt"), "implemented after constraint test\\n");
+  const shouldRepair =
+    ${JSON.stringify(repairOn)} === "retry" && prompt.includes("SDLC Recovery Prompt") ||
+    ${JSON.stringify(repairOn)} === "escalation" && prompt.includes("SDLC Escalation Prompt");
+  if (shouldRepair) {
+    data.tasks["1"].status = "to-be-reviewed";
+    data.tasks["1"].updatedAt = now;
+  }
+  await fs.writeFile(dataPath, JSON.stringify(data, null, 2) + "\\n");
+}
+`,
+    { mode: 0o755 }
+  );
+  await fs.chmod(fakeCodex, 0o755);
+  return fakeCodex;
+}
+
+async function writeFakeFeedbackCodex(cwd: string): Promise<string> {
+  const binDir = path.join(cwd, "bin");
+  await fs.mkdir(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, "fake-feedback-codex.mjs");
+  await fs.writeFile(
+    fakeCodex,
+    `#!/usr/bin/env node
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+const prompt = await new Promise((resolve) => {
+  let value = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => value += chunk);
+  process.stdin.on("end", () => resolve(value));
+});
+
+const dataPath = path.join(process.cwd(), ".sdlc", "data.json");
+const data = JSON.parse(await fs.readFile(dataPath, "utf8"));
+const now = "2026-01-01T00:00:00.000Z";
+const action = prompt.match(/Action: ([a-z-]+)/)?.[1] ?? data.activeRun?.action ?? "";
+console.log(JSON.stringify({ type: "thread.started", thread_id: "feedback-thread" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "feedback workflow " + action } }));
+
+function writeData() {
+  return fs.writeFile(dataPath, JSON.stringify(data, null, 2) + "\\n");
+}
+
+if (action === "implement-task") {
+  await fs.writeFile(path.join(process.cwd(), "implementation.txt"), "implemented with review issue\\n");
+  data.tasks["1"].status = "to-be-reviewed";
+  data.tasks["1"].updatedAt = now;
+  await writeData();
+} else if (action === "review-task") {
+  await fs.appendFile(path.join(process.cwd(), ".sdlc/docs/epic-1/tasks/task-1.md"), "\\nReview: change requested. Fix the issue.\\n");
+  data.tasks["1"].status = "change-requested";
+  data.tasks["1"].updatedAt = now;
+  await writeData();
+} else if (action === "address-review") {
+  await fs.appendFile(path.join(process.cwd(), "implementation.txt"), "addressed original feedback\\n");
+  await fs.appendFile(path.join(process.cwd(), ".sdlc/docs/epic-1/tasks/task-1.md"), "\\nAddressed feedback: original issue fixed.\\n");
+  data.tasks["1"].status = "addressed-feedback";
+  data.tasks["1"].updatedAt = now;
+  await writeData();
+} else if (action === "review-addressed-feedback") {
+  await fs.appendFile(path.join(process.cwd(), "implementation.txt"), "reviewer final fix\\n");
+  await fs.appendFile(path.join(process.cwd(), ".sdlc/docs/epic-1/tasks/task-1.md"), "\\nAddressed-feedback review: fixed final issue and approved.\\n");
+  data.tasks["1"].status = "done";
+  data.tasks["1"].updatedAt = now;
+  await writeData();
+}
 `,
     { mode: 0o755 }
   );
@@ -386,6 +568,22 @@ const now = "2026-01-01T00:00:00.000Z";
 console.log(JSON.stringify({ type: "step_start", sessionID: "ses_fake_1", part: { type: "step-start" } }));
 console.log(JSON.stringify({ type: "reasoning", sessionID: "ses_fake_1", part: { type: "reasoning", text: "OpenCode visible reasoning" } }));
 console.log(JSON.stringify({ type: "text", sessionID: "ses_fake_1", part: { type: "text", text: "## OpenCode agent message" } }));
+console.log(JSON.stringify({
+  type: "tool_use",
+  sessionID: "ses_fake_1",
+  part: {
+    type: "tool",
+    callID: "tool_fake_1",
+    tool: "bash",
+    state: {
+      status: "completed",
+      input: { command: "echo opencode-tool", description: "Print from OpenCode tool" },
+      output: "opencode-tool\\n",
+      title: "Print from OpenCode tool",
+      metadata: { exit: 0, output: "opencode-tool\\n", description: "Print from OpenCode tool" }
+    }
+  }
+}));
 
 if (prompt.includes("Action: implement-task")) {
   await fs.writeFile(path.join(process.cwd(), "implementation.txt"), "implemented by opencode\\n");

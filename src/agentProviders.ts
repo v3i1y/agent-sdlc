@@ -8,10 +8,11 @@ export type AgentSession = {
 };
 
 export type AgentInvocation = {
+  tool: AgentTool;
   command: string[];
   stdin?: string;
   commandForLog: string[];
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort: ReasoningEffort | null;
   reasoningEffortApplied: boolean;
   stage: StageConfig;
   resumedSession?: AgentSession;
@@ -21,7 +22,7 @@ export type AgentRuntimeConfig = {
   tool: AgentTool;
   commandSource: "default" | "custom";
   executionMode: "full-auto" | "danger-bypass" | "custom";
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort: ReasoningEffort | null;
   reasoningEffortApplied: boolean;
   resumedSession?: AgentSession;
   cwd: string;
@@ -29,7 +30,6 @@ export type AgentRuntimeConfig = {
   commandPreview: string;
   model?: string;
   agent?: string;
-  variant?: string;
 };
 
 export function buildAgentInvocation(
@@ -37,18 +37,24 @@ export function buildAgentInvocation(
   cwd: string,
   prompt: string,
   item: NextResult["item"],
-  resumedSession?: AgentSession
+  resumedSession?: AgentSession,
+  options: { stage?: StageConfig } = {}
 ): AgentInvocation {
-  const stage = stageFor(config, item);
+  const stage = options.stage ?? stageFor(config, item);
+  const tool = stage.tool ?? config.agent.tool;
   const reasoningEffort = reasoningEffortFor(item, stage);
-  if (config.agent.tool === "opencode") return buildOpenCodeInvocation(config, cwd, prompt, stage, reasoningEffort, resumedSession);
+  if (tool === "opencode") return buildOpenCodeInvocation(config, cwd, prompt, stage, reasoningEffort, resumedSession);
   return buildCodexInvocation(config, cwd, prompt, stage, reasoningEffort, resumedSession);
+}
+
+export function agentToolFor(config: SdlcConfig, item: NextResult["item"]): AgentTool {
+  return stageFor(config, item).tool ?? config.agent.tool;
 }
 
 export function buildAgentRuntimeConfig(config: SdlcConfig, cwd: string, invocation: AgentInvocation): AgentRuntimeConfig {
   const commandSource = config.agent.command ? "custom" : "default";
   return {
-    tool: config.agent.tool,
+    tool: invocation.tool,
     commandSource,
     executionMode: commandSource === "custom" ? "custom" : config.agent.danger ? "danger-bypass" : "full-auto",
     reasoningEffort: invocation.reasoningEffort,
@@ -58,8 +64,7 @@ export function buildAgentRuntimeConfig(config: SdlcConfig, cwd: string, invocat
     command: invocation.commandForLog,
     commandPreview: commandPreview(invocation.commandForLog),
     model: invocation.stage.model ?? undefined,
-    agent: invocation.stage.agent ?? undefined,
-    variant: invocation.stage.variant ?? undefined
+    agent: invocation.stage.agent ?? undefined
   };
 }
 
@@ -106,12 +111,12 @@ function buildCodexInvocation(
   cwd: string,
   prompt: string,
   stage: StageConfig,
-  reasoningEffort: ReasoningEffort,
+  reasoningEffort: ReasoningEffort | null,
   resumedSession?: AgentSession
 ): AgentInvocation {
   const base = commandBase(config, "codex");
   const args = config.agent.args;
-  const reasoningArgs = ["-c", `model_reasoning_effort="${reasoningEffort}"`];
+  const reasoningArgs = reasoningEffort ? ["-c", `model_reasoning_effort="${reasoningEffort}"`] : [];
   const modelArgs = stage.model ? ["-c", `model="${stage.model}"`] : [];
   const command = config.agent.command
     ? [...base, ...args]
@@ -141,6 +146,7 @@ function buildCodexInvocation(
           "-"
         ];
   return {
+    tool: "codex",
     command,
     stdin: prompt,
     commandForLog: command,
@@ -156,7 +162,7 @@ function buildOpenCodeInvocation(
   cwd: string,
   prompt: string,
   stage: StageConfig,
-  reasoningEffort: ReasoningEffort,
+  reasoningEffort: ReasoningEffort | null,
   resumedSession?: AgentSession
 ): AgentInvocation {
   const base = commandBase(config, "opencode");
@@ -180,11 +186,12 @@ function buildOpenCodeInvocation(
         ...(resumedSession ? ["--session", resumedSession.sessionId] : []),
         ...(stage.model ? ["--model", stage.model] : []),
         ...(stage.agent ? ["--agent", stage.agent] : []),
-        ...(stage.variant ? ["--variant", stage.variant] : ["--variant", reasoningEffort]),
+        ...(reasoningEffort ? ["--variant", openCodeVariantFor(reasoningEffort)] : []),
         ...args,
         prompt
       ];
   return {
+    tool: "opencode",
     command,
     commandForLog: command.map((part) => (part === prompt ? "<prompt>" : part)),
     reasoningEffort,
@@ -203,12 +210,18 @@ function stageFor(config: SdlcConfig, item: NextResult["item"]): StageConfig {
   return config.agent.stages[item.action];
 }
 
-function reasoningEffortFor(item: NextResult["item"], stage: StageConfig): ReasoningEffort {
-  if (stage.reasoning) return stage.reasoning;
+function reasoningEffortFor(item: NextResult["item"], stage: StageConfig): ReasoningEffort | null {
+  if ("reasoning" in stage) return stage.reasoning ?? null;
   if (item.type === "task") return reasoningEffortForComplexity(item.complexity ?? "medium", stage);
   return "medium";
 }
 
 function reasoningEffortForComplexity(complexity: TaskComplexity, stage: StageConfig): ReasoningEffort {
   return stage.reasoningByComplexity?.[complexity] ?? "medium";
+}
+
+function openCodeVariantFor(reasoningEffort: ReasoningEffort): string {
+  if (reasoningEffort === "xhigh") return "max";
+  if (reasoningEffort === "low") return "minimal";
+  return reasoningEffort;
 }

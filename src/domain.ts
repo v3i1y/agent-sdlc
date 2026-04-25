@@ -537,7 +537,9 @@ export class SdlcService {
 
     const dirty = await this.isGitDirty(workspace.root);
     if (dirty) {
-      const reviewTask = await this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested"], { storyId: options.storyId });
+      const reviewTask = await this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested", "addressed-feedback"], {
+        storyId: options.storyId
+      });
       if (reviewTask) return reviewTask;
     }
 
@@ -559,7 +561,7 @@ export class SdlcService {
     const openTask = await this.firstReadyTask(workspace, epicId, ["open"], { storyId: options.storyId });
     if (openTask) return openTask;
 
-    return this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested"], { storyId: options.storyId });
+    return this.firstReadyTask(workspace, epicId, ["to-be-reviewed", "change-requested", "addressed-feedback"], { storyId: options.storyId });
   }
 
   private async firstReadyStory(workspace: Workspace, epicId: number): Promise<NextResult | null> {
@@ -871,7 +873,7 @@ function byId<T extends { id: number }>(left: T, right: T): number {
 }
 
 function completedActiveTaskAction(status: TaskStatus, action: WorkAction): TaskWorkAction | null {
-  if (status === "done" && (action === "review-task" || action === "address-review")) return action;
+  if (status === "done" && (action === "review-task" || action === "address-review" || action === "review-addressed-feedback")) return action;
   return null;
 }
 

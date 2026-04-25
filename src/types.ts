@@ -8,11 +8,12 @@ export const taskStatuses = [
   "in-progress",
   "to-be-reviewed",
   "change-requested",
+  "addressed-feedback",
   "done",
   "cancelled"
 ] as const;
 
-export const workActions = ["specify-story", "implement-task", "review-task", "address-review"] as const;
+export const workActions = ["specify-story", "implement-task", "review-task", "address-review", "review-addressed-feedback"] as const;
 export const taskComplexities = ["low", "medium", "high"] as const;
 
 export type EpicStatus = (typeof epicStatuses)[number];
@@ -180,7 +181,7 @@ export type WorkItem =
     }
   | {
       type: "task";
-      action: "implement-task" | "review-task" | "address-review";
+      action: "implement-task" | "review-task" | "address-review" | "review-addressed-feedback";
       id: number;
       epicId: number;
       storyId?: number;
@@ -227,7 +228,8 @@ export const taskTransitions: Record<TaskStatus, TaskStatus[]> = {
   open: ["in-progress", "cancelled"],
   "in-progress": ["to-be-reviewed", "change-requested", "cancelled"],
   "to-be-reviewed": ["done", "change-requested"],
-  "change-requested": ["in-progress", "done", "cancelled"],
+  "change-requested": ["in-progress", "addressed-feedback", "cancelled"],
+  "addressed-feedback": ["done", "cancelled"],
   done: ["change-requested"],
   cancelled: ["open"]
 };
@@ -236,5 +238,6 @@ export function actionForTaskStatus(status: TaskStatus): TaskWorkAction | null {
   if (status === "open" || status === "in-progress") return "implement-task";
   if (status === "to-be-reviewed") return "review-task";
   if (status === "change-requested") return "address-review";
+  if (status === "addressed-feedback") return "review-addressed-feedback";
   return null;
 }

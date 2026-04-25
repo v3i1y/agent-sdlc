@@ -184,6 +184,19 @@ describe("sdlc CLI", () => {
     expect(next.activeRun).toBeNull();
   });
 
+  it("selects addressed-feedback tasks for addressed-feedback review", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["task", "create", "--epic", "1", "Fix review feedback"], cwd);
+    await jsonRun(["task", "status", "1", "in-progress"], cwd);
+    await jsonRun(["task", "status", "1", "change-requested"], cwd);
+    await jsonRun(["task", "status", "1", "addressed-feedback"], cwd);
+
+    const next = await jsonRun<{ item: { type: string; id: number; status: string; action: string } }>(["next", "--epic", "1"], cwd);
+
+    expect(next.item).toMatchObject({ type: "task", id: 1, status: "addressed-feedback", action: "review-addressed-feedback" });
+  });
+
   it("rejects dependency cycles", async () => {
     const cwd = await tempRepo();
     await jsonRun(["epic", "create", "Build CLI"], cwd);

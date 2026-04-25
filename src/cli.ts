@@ -408,7 +408,6 @@ type AgentConfigSummary = {
   commandPreview: string;
   model?: string;
   agent?: string;
-  variant?: string;
 };
 
 function summarizeWork(work: StartEvent extends infer Event ? Event extends { work: infer Work } ? Work : never : never): WorkSummary {
@@ -430,8 +429,7 @@ function summarizeAgentConfig(config: AgentConfig): AgentConfigSummary {
     resumedSession: config.resumedSession,
     commandPreview: config.commandPreview,
     model: config.model,
-    agent: config.agent,
-    variant: config.variant
+    agent: config.agent
   };
 }
 
@@ -442,6 +440,11 @@ function formatStartProgress(event: StartEvent, plainMode = false): string {
     const start = formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.bold("start")} ${event.work.type} ${event.work.id} ${style.dim(`(${event.work.action})`)}${style.dim(resume)}`);
     const config = formatAgentConfig(event.work, event.agentConfig, style);
     return `${start}\n${config}`;
+  }
+  if (event.type === "agent-recovery") {
+    const label = event.mode === "retry" ? "retrying same session" : "escalating";
+    const prompt = event.prompt ? ` prompt=${event.prompt}` : "";
+    return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.warn(label)} ${style.dim(event.reason)}${style.dim(prompt)}`)}\n`;
   }
   if (event.type === "run-log") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim("log")} ${style.path(event.dir)}`)}\n`;
   if (event.type === "agent-session") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim(`${event.session.tool} session`)} ${event.session.sessionId}`)}\n`;
@@ -467,8 +470,8 @@ function formatAgentConfig(work: Workish, config: AgentConfig, style: ProgressSt
   const resume = config.resumedSession ? ` resume=${config.resumedSession.sessionId}` : "";
   const model = config.model ? ` model=${config.model}` : "";
   const agent = config.agent ? ` agent=${config.agent}` : "";
-  const variant = config.variant ? ` variant=${config.variant}` : "";
-  return `${formatWorkLine(work, style, `${style.sdlc("sdlc")} ${style.dim("agent config")} tool=${config.tool} reasoning=${config.reasoningEffort}${applied} mode=${config.executionMode} source=${config.commandSource}${model}${agent}${variant}${resume} command=${style.path(config.commandPreview)}`)}\n`;
+  const reasoning = config.reasoningEffort ?? "none";
+  return `${formatWorkLine(work, style, `${style.sdlc("sdlc")} ${style.dim("agent config")} tool=${config.tool} reasoning=${reasoning}${applied} mode=${config.executionMode} source=${config.commandSource}${model}${agent}${resume} command=${style.path(config.commandPreview)}`)}\n`;
 }
 
 type Workish = StartEvent extends infer Event ? Event extends { work: infer Work } ? Work : never : never;
@@ -481,6 +484,7 @@ function workPhase(work: Workish): string {
   if (work.action === "implement-task") return "coding";
   if (work.action === "review-task") return "review";
   if (work.action === "address-review") return "changes";
+  if (work.action === "review-addressed-feedback") return "re-review";
   if (work.action === "specify-story") return "spec";
   return work.action;
 }
@@ -522,6 +526,7 @@ function summarizeOpenCodeEvent(parsed: AgentJsonEvent, style: ProgressStyle): s
     const text = parsed.part?.text ?? parsed.text ?? "";
     return `${style.reasoning("reasoning")}${text ? formatMarkdownBlock(text, style) : " (no visible summary emitted)"}`;
   }
+  if (parsed.type === "tool_use") return summarizeOpenCodeToolUse(parsed.part, style);
   if (parsed.type === "tool" || parsed.type === "tool_start" || parsed.type === "tool_finish") {
     return summarizeItem(parsed.type === "tool_finish" ? "completed" : "started", parsed.part, style);
   }
@@ -624,6 +629,22 @@ type AgentItem = {
   stdout?: string;
   stderr?: string;
   tokens?: unknown;
+  callID?: string;
+  tool?: string;
+  state?: OpenCodeToolState;
+};
+
+type OpenCodeToolState = {
+  status?: string;
+  input?: unknown;
+  output?: string;
+  title?: string;
+  metadata?: {
+    output?: string;
+    description?: string;
+    exit?: number;
+    [key: string]: unknown;
+  };
 };
 
 function summarizeItem(state: "started" | "completed", item: AgentItem | undefined, style: ProgressStyle): string {
@@ -660,6 +681,20 @@ function summarizeGenericItem(state: "started" | "completed", item: AgentItem, s
   return `${style.dim(item.type ?? "agent event")} ${style.muted(describeItem(item))}`;
 }
 
+function summarizeOpenCodeToolUse(item: AgentItem | undefined, style: ProgressStyle): string {
+  if (!item) return style.dim("tool use");
+  const toolName = item.tool ?? item.name ?? item.type ?? "tool";
+  const state = item.state;
+  const status = state?.status ? ` ${style.dim(state.status)}` : "";
+  const title = state?.title ?? state?.metadata?.description ?? "";
+  const input = formatOpenCodeToolInput(state?.input, style);
+  const output = state?.output ?? state?.metadata?.output;
+  const outputBlock = output ? `${style.bold("command output")} ${style.dim(item.callID ?? "")}${formatToolOutput(output, style)}` : "";
+  const titleLine = title ? `\n${indentMuted(title, style)}` : "";
+  const header = `${formatToolNameLabel(toolName, style)}${status}`;
+  return outputBlock ? `${header}${titleLine}${input}\n${outputBlock}` : `${header}${titleLine}${input}`;
+}
+
 function looksToolLike(item: AgentItem): boolean {
   const type = item.type ?? "";
   return /tool|command|exec|function|shell|patch|output/i.test(type) || Boolean(item.name || item.call_id);
@@ -668,6 +703,13 @@ function looksToolLike(item: AgentItem): boolean {
 function formatCommandLabel(item: AgentItem, style: ProgressStyle): string {
   const name = item.name ?? item.type ?? "";
   if (!name || /^(command_execution|exec_command|shell|bash|zsh|sh|function_call|custom_tool_call)$/.test(name)) {
+    return style.bold("running command");
+  }
+  return `${style.bold("running command")} ${style.path(name)}`;
+}
+
+function formatToolNameLabel(name: string, style: ProgressStyle): string {
+  if (!name || /^(command_execution|exec_command|function_call|custom_tool_call)$/.test(name)) {
     return style.bold("running command");
   }
   return `${style.bold("running command")} ${style.path(name)}`;
@@ -729,6 +771,20 @@ function formatToolInput(input: string | undefined, style: ProgressStyle): strin
   } catch {
     return `\n${indentMuted(previewText(input, { maxLines: 2, maxChars: 180 }), style)}`;
   }
+}
+
+function formatOpenCodeToolInput(input: unknown, style: ProgressStyle): string {
+  if (!input) return "";
+  if (typeof input === "string") return formatToolInput(input, style);
+  if (typeof input !== "object") return formatMutedBlock(previewText(String(input), { maxLines: 2, maxChars: 180 }), style);
+  const record = input as Record<string, unknown>;
+  const command = firstString(record.command, record.cmd, record.pattern, record.filePath, record.path);
+  if (command) return formatMutedBlock(previewText(command, { maxLines: 2, maxChars: 180 }), style);
+  return formatMutedBlock(previewText(JSON.stringify(record, null, 2), { maxLines: 4, maxChars: 240 }), style);
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  return values.find((value): value is string => typeof value === "string" && value.length > 0);
 }
 
 function formatToolOutput(output: string | undefined, style: ProgressStyle): string {
