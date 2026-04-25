@@ -1,0 +1,216 @@
+import { z } from "zod";
+
+export const epicStatuses = ["open", "in-progress", "done", "cancelled"] as const;
+export const storyStatuses = ["open", "in-progress", "done", "cancelled"] as const;
+export const taskStatuses = [
+  "open",
+  "in-progress",
+  "to-be-reviewed",
+  "change-requested",
+  "done",
+  "cancelled"
+] as const;
+
+export const workActions = ["specify-story", "implement-task", "review-task", "address-review"] as const;
+
+export type EpicStatus = (typeof epicStatuses)[number];
+export type StoryStatus = (typeof storyStatuses)[number];
+export type TaskStatus = (typeof taskStatuses)[number];
+export type WorkAction = (typeof workActions)[number];
+export type TaskWorkAction = Exclude<WorkAction, "specify-story">;
+export type EntityType = "story" | "task";
+
+export type DependencyRef = {
+  type: EntityType;
+  id: number;
+};
+
+export type EpicRecord = {
+  id: number;
+  status: EpicStatus;
+  files: {
+    requirements: string;
+    design: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type StoryRecord = {
+  id: number;
+  epicId: number;
+  files: {
+    spec: string;
+  };
+  dependsOn: DependencyRef[];
+  status: StoryStatus;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type TaskRecord = {
+  id: number;
+  epicId: number;
+  storyId?: number;
+  status: TaskStatus;
+  files: {
+    task: string;
+  };
+  dependsOn: DependencyRef[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ActiveRun = {
+  itemType: EntityType;
+  itemId: number;
+  action: WorkAction;
+  epicId: number;
+  startedAt: string;
+  updatedAt: string;
+};
+
+export type SdlcData = {
+  version: 1;
+  nextIds: {
+    epic: number;
+    story: number;
+    task: number;
+  };
+  epics: Record<string, EpicRecord>;
+  stories: Record<string, StoryRecord>;
+  tasks: Record<string, TaskRecord>;
+  activeRun: ActiveRun | null;
+};
+
+const dependencySchema = z.object({
+  type: z.enum(["story", "task"]),
+  id: z.number().int().positive()
+});
+
+const activeRunSchema = z.object({
+  itemType: z.enum(["story", "task"]),
+  itemId: z.number().int().positive(),
+  action: z.enum(workActions),
+  epicId: z.number().int().positive(),
+  startedAt: z.string(),
+  updatedAt: z.string()
+});
+
+const epicSchema = z.object({
+  id: z.number().int().positive(),
+  status: z.enum(epicStatuses),
+  files: z.object({
+    requirements: z.string().min(1),
+    design: z.string().min(1)
+  }),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+
+const storySchema = z.object({
+  id: z.number().int().positive(),
+  epicId: z.number().int().positive(),
+  files: z.object({
+    spec: z.string().min(1)
+  }),
+  dependsOn: z.array(dependencySchema).default([]),
+  status: z.enum(storyStatuses),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+
+const taskSchema = z.object({
+  id: z.number().int().positive(),
+  epicId: z.number().int().positive(),
+  storyId: z.number().int().positive().optional(),
+  status: z.enum(taskStatuses),
+  files: z.object({
+    task: z.string().min(1)
+  }),
+  dependsOn: z.array(dependencySchema).default([]),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+
+export const sdlcDataSchema = z.object({
+  version: z.literal(1),
+  nextIds: z.object({
+    epic: z.number().int().positive(),
+    story: z.number().int().positive(),
+    task: z.number().int().positive()
+  }),
+  epics: z.record(epicSchema),
+  stories: z.record(storySchema),
+  tasks: z.record(taskSchema),
+  activeRun: activeRunSchema.nullable().default(null)
+});
+
+export type WorkItem =
+  | {
+      type: "story";
+      action: "specify-story";
+      id: number;
+      epicId: number;
+      title: string;
+      status: StoryStatus;
+      ready: boolean;
+      blockedBy: DependencyRef[];
+    }
+  | {
+      type: "task";
+      action: "implement-task" | "review-task" | "address-review";
+      id: number;
+      epicId: number;
+      storyId?: number;
+      title: string;
+      status: TaskStatus;
+      ready: boolean;
+      blockedBy: DependencyRef[];
+    };
+
+export type WorkContext = {
+  files: {
+    requirements: string;
+    design: string;
+    spec?: string;
+    task?: string;
+  };
+};
+
+export type NextResult = {
+  item: WorkItem;
+  context: WorkContext;
+  activeRun: ActiveRun | null;
+};
+
+export function createInitialData(): SdlcData {
+  return {
+    version: 1,
+    nextIds: {
+      epic: 1,
+      story: 1,
+      task: 1
+    },
+    epics: {},
+    stories: {},
+    tasks: {},
+    activeRun: null
+  };
+}
+
+export const taskTransitions: Record<TaskStatus, TaskStatus[]> = {
+  open: ["in-progress", "cancelled"],
+  "in-progress": ["to-be-reviewed", "change-requested", "cancelled"],
+  "to-be-reviewed": ["done", "change-requested"],
+  "change-requested": ["in-progress", "done", "cancelled"],
+  done: ["change-requested"],
+  cancelled: ["open"]
+};
+
+export function actionForTaskStatus(status: TaskStatus): TaskWorkAction | null {
+  if (status === "open" || status === "in-progress") return "implement-task";
+  if (status === "to-be-reviewed") return "review-task";
+  if (status === "change-requested") return "address-review";
+  return null;
+}
