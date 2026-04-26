@@ -5,7 +5,7 @@ import { Command, CommanderError } from "commander";
 import { Marked } from "marked";
 import { markedTerminal } from "marked-terminal";
 import { agentHelp, agentHelpText } from "./agentHelp.js";
-import { startLoop, type AgentConfig, type StartEvent } from "./automation.js";
+import { activeEscalation, startLoop, type AgentConfig, type StartEvent } from "./automation.js";
 import { loadSdlcConfig } from "./config.js";
 import { SdlcService } from "./domain.js";
 import { AppError, isAppError } from "./errors.js";
@@ -299,6 +299,23 @@ export async function runCli(argv: string[] = process.argv, io: CliIo = {}): Pro
       }
     });
 
+  program
+    .command("escalate")
+    .description("Ask the configured escalation agent for help with the active SDLC run")
+    .argument("<message...>", "Escalation request")
+    .option("--no-log-runs", "Disable writing .sdlc/runs prompt and event logs")
+    .option("--events", "Emit the full escalation event stream as JSON")
+    .action(async (messageParts: string[], options) => {
+      const events = await activeEscalation(service, {
+        message: messageParts.join(" "),
+        logRuns: options.logRuns,
+        onProgress: (event) => writeErr(formatStartProgress(event, program.opts<{ plain?: boolean }>().plain))
+      });
+      if (options.events) {
+        await emit(events);
+      }
+    });
+
   try {
     await program.parseAsync(argv);
     return 0;
@@ -449,7 +466,7 @@ function formatStartProgress(event: StartEvent, plainMode = false): string {
   if (event.type === "run-log") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim("log")} ${style.path(event.dir)}`)}\n`;
   if (event.type === "agent-session") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim(`${event.session.tool} session`)} ${event.session.sessionId}`)}\n`;
   if (event.type === "agent-complete") {
-    return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.dim(`${event.tool} exited`)} ${event.exitCode === 0 ? style.ok(String(event.exitCode)) : style.warn(String(event.exitCode))}`)}\n`;
+    return `${formatWorkLine(event.work, style, `${formatAgentIdentity(event.agentConfig ?? event.tool, style)} ${style.dim("exited")} ${event.exitCode === 0 ? style.ok(String(event.exitCode)) : style.warn(String(event.exitCode))}`)}\n`;
   }
   if (event.type === "file-changes") return formatFileChanges(event.work, event.files, style);
   if (event.type === "git-commit") return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.ok("committed")} ${style.quote(event.message)}`)}\n`;
@@ -458,29 +475,45 @@ function formatStartProgress(event: StartEvent, plainMode = false): string {
   }
   if (event.type === "completed") return `${style.sdlc("sdlc")} ${style.ok("completed")} ${event.iterations} iteration(s)\n`;
   if (event.type === "no-work") return `${style.sdlc("sdlc")} ${style.dim("no eligible work")} epic ${event.epicId}\n`;
+  if (event.type === "notification") {
+    const name = event.name ? ` ${event.name}` : "";
+    return `${style.sdlc("sdlc")} ${style.dim("notified")} ${event.channel}${name}\n`;
+  }
+  if (event.type === "notification-failed") {
+    const name = event.name ? ` ${event.name}` : "";
+    return `${style.sdlc("sdlc")} ${style.warn("notification failed")} ${event.channel}${name}: ${style.dim(event.error)}\n`;
+  }
   if (event.type === "agent-output") {
     const summary = summarizeAgentLine(event.tool, event.line, style);
-    return summary ? `${formatWorkLine(event.work, style, `${style.agentTool(event.tool)} ${summary}`)}\n` : "";
+    return summary ? `${formatWorkLine(event.work, style, `${formatAgentIdentity(event.agentConfig ?? event.tool, style)} ${summary}`)}\n` : "";
   }
   return "";
 }
 
 function formatAgentConfig(work: Workish, config: AgentConfig, style: ProgressStyle): string {
-  const applied = config.reasoningEffortApplied ? "" : " requested";
   const resume = config.resumedSession ? ` resume=${config.resumedSession.sessionId}` : "";
-  const model = config.model ? ` model=${config.model}` : "";
   const agent = config.agent ? ` agent=${config.agent}` : "";
-  const reasoning = config.reasoningEffort ?? "none";
-  return `${formatWorkLine(work, style, `${style.sdlc("sdlc")} ${style.dim("agent config")} tool=${config.tool} reasoning=${reasoning}${applied} mode=${config.executionMode} source=${config.commandSource}${model}${agent}${resume} command=${style.path(config.commandPreview)}`)}\n`;
+  return `${formatWorkLine(work, style, `${style.sdlc("sdlc")} ${style.dim("agent config")} ${formatAgentIdentity(config, style)} mode=${config.executionMode} source=${config.commandSource}${agent}${resume} command=${style.path(config.commandPreview)}`)}\n`;
 }
 
 type Workish = StartEvent extends infer Event ? Event extends { work: infer Work } ? Work : never : never;
+
+type AgentIdentity = string | Pick<AgentConfigSummary, "tool" | "model" | "reasoningEffort" | "reasoningEffortApplied">;
+
+function formatAgentIdentity(agent: AgentIdentity, style: ProgressStyle): string {
+  if (typeof agent === "string") return style.agentTool(`[${agent}]`);
+  const model = agent.model ?? "default";
+  const reasoning = agent.reasoningEffort ?? "none";
+  const requested = agent.reasoningEffortApplied ? "" : " requested";
+  return `${style.agentTool(`[${agent.tool}]`)} ${style.path(model)} ${style.dim(`[${reasoning}${requested}]`)}`;
+}
 
 function formatWorkLine(work: Workish, style: ProgressStyle, message: string): string {
   return `${style.dim(`[${work.type} ${work.id} ${workPhase(work)}]`)} ${message}`;
 }
 
 function workPhase(work: Workish): string {
+  if (work.action === "plan-task") return "planning";
   if (work.action === "implement-task") return "coding";
   if (work.action === "review-task") return "review";
   if (work.action === "address-review") return "changes";

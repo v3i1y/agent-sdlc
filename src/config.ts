@@ -4,7 +4,7 @@ import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { AppError } from "./errors.js";
-import type { TaskComplexity, WorkAction } from "./types.js";
+import type { TaskComplexity } from "./types.js";
 
 export const agentTools = ["codex", "opencode"] as const;
 export const reasoningEfforts = ["low", "medium", "high", "xhigh"] as const;
@@ -15,10 +15,29 @@ export type ReasoningEffort = (typeof reasoningEfforts)[number];
 export type StageConfig = {
   tool?: AgentTool | null;
   reasoning?: ReasoningEffort | null;
-  reasoningByComplexity?: Partial<Record<TaskComplexity, ReasoningEffort>>;
   model?: string | null;
   agent?: string | null;
 };
+
+export type BaseStageKey = "specify-story" | "plan-task" | "implement-task" | "review-task";
+export type ComplexityStageKey = `${"implement-task" | "review-task"}:${TaskComplexity}`;
+export type ConfigurableStageKey = BaseStageKey | ComplexityStageKey;
+export type StageConfigMap = Record<BaseStageKey, StageConfig> & Partial<Record<ComplexityStageKey, StageConfig>>;
+
+export type TelegramNotificationChannel = {
+  type: "telegram";
+  name?: string | null;
+  botToken?: string | null;
+  botTokenEnv?: string | null;
+  chatId?: string | number | null;
+  chatIdEnv?: string | null;
+  apiBaseUrl: string;
+  timeoutMs: number;
+  parseMode?: "HTML" | "MarkdownV2" | null;
+  disableNotification: boolean;
+};
+
+export type NotificationChannel = TelegramNotificationChannel;
 
 export type SdlcConfig = {
   agent: {
@@ -35,7 +54,11 @@ export type SdlcConfig = {
         enabled: boolean;
       };
     };
-    stages: Record<WorkAction, StageConfig>;
+    stages: StageConfigMap;
+  };
+  notifications: {
+    enabled: boolean;
+    channels: NotificationChannel[];
   };
 };
 
@@ -48,21 +71,23 @@ const stageConfigSchema = z
   .object({
     tool: z.enum(agentTools).nullable().optional(),
     reasoning: z.enum(reasoningEfforts).nullable().optional(),
-    reasoningByComplexity: z
-      .object({
-        low: z.enum(reasoningEfforts).optional(),
-        medium: z.enum(reasoningEfforts).optional(),
-        high: z.enum(reasoningEfforts).optional()
-      })
-      .optional(),
     model: z.string().min(1).nullable().optional(),
     agent: z.string().min(1).nullable().optional()
   })
   .strict();
 
+const legacyReasoningByComplexitySchema = z
+  .object({
+    low: z.enum(reasoningEfforts).optional(),
+    medium: z.enum(reasoningEfforts).optional(),
+    high: z.enum(reasoningEfforts).optional()
+  })
+  .optional();
+
 const inputStageConfigSchema = stageConfigSchema
   .extend({
-    variant: z.string().min(1).nullable().optional()
+    variant: z.string().min(1).nullable().optional(),
+    reasoningByComplexity: legacyReasoningByComplexitySchema
   })
   .strict();
 
@@ -75,6 +100,36 @@ const recoveryEscalationSchema = stageConfigSchema
 const inputRecoveryEscalationSchema = inputStageConfigSchema
   .extend({
     enabled: z.boolean().optional()
+  })
+  .strict();
+
+const inputTelegramNotificationChannelSchema = z
+  .object({
+    type: z.literal("telegram"),
+    name: z.string().min(1).nullable().optional(),
+    botToken: z.string().min(1).nullable().optional(),
+    botTokenEnv: z.string().min(1).nullable().optional(),
+    chatId: z.union([z.string().min(1), z.number().int()]).nullable().optional(),
+    chatIdEnv: z.string().min(1).nullable().optional(),
+    apiBaseUrl: z.string().url().optional(),
+    timeoutMs: z.number().int().positive().optional(),
+    parseMode: z.enum(["HTML", "MarkdownV2"]).nullable().optional(),
+    disableNotification: z.boolean().optional()
+  })
+  .strict();
+
+const resolvedTelegramNotificationChannelSchema = z
+  .object({
+    type: z.literal("telegram"),
+    name: z.string().min(1).nullable().optional(),
+    botToken: z.string().min(1).nullable().optional(),
+    botTokenEnv: z.string().min(1).nullable().optional(),
+    chatId: z.union([z.string().min(1), z.number().int()]).nullable().optional(),
+    chatIdEnv: z.string().min(1).nullable().optional(),
+    apiBaseUrl: z.string().url(),
+    timeoutMs: z.number().int().positive(),
+    parseMode: z.enum(["HTML", "MarkdownV2"]).nullable().optional(),
+    disableNotification: z.boolean()
   })
   .strict();
 
@@ -102,13 +157,28 @@ const partialConfigSchema = z
         stages: z
           .object({
             "specify-story": inputStageConfigSchema.optional(),
+            "plan-task": inputStageConfigSchema.optional(),
             "implement-task": inputStageConfigSchema.optional(),
+            "implement-task:low": inputStageConfigSchema.optional(),
+            "implement-task:medium": inputStageConfigSchema.optional(),
+            "implement-task:high": inputStageConfigSchema.optional(),
             "review-task": inputStageConfigSchema.optional(),
+            "review-task:low": inputStageConfigSchema.optional(),
+            "review-task:medium": inputStageConfigSchema.optional(),
+            "review-task:high": inputStageConfigSchema.optional(),
+            // Deprecated: these actions intentionally share implement/review stage config.
             "address-review": inputStageConfigSchema.optional(),
             "review-addressed-feedback": inputStageConfigSchema.optional()
           })
           .strict()
           .optional()
+      })
+      .strict()
+      .optional(),
+    notifications: z
+      .object({
+        enabled: z.boolean().optional(),
+        channels: z.array(inputTelegramNotificationChannelSchema).optional()
       })
       .strict()
       .optional()
@@ -130,11 +200,20 @@ const resolvedConfigSchema = z.object({
     }),
     stages: z.object({
       "specify-story": stageConfigSchema,
+      "plan-task": stageConfigSchema,
       "implement-task": stageConfigSchema,
+      "implement-task:low": stageConfigSchema.optional(),
+      "implement-task:medium": stageConfigSchema.optional(),
+      "implement-task:high": stageConfigSchema.optional(),
       "review-task": stageConfigSchema,
-      "address-review": stageConfigSchema,
-      "review-addressed-feedback": stageConfigSchema
+      "review-task:low": stageConfigSchema.optional(),
+      "review-task:medium": stageConfigSchema.optional(),
+      "review-task:high": stageConfigSchema.optional()
     })
+  }),
+  notifications: z.object({
+    enabled: z.boolean(),
+    channels: z.array(resolvedTelegramNotificationChannelSchema)
   })
 });
 
@@ -164,15 +243,26 @@ export const defaultSdlcConfig: SdlcConfig = {
         model: null,
         agent: null
       },
-      "implement-task": {
+      "plan-task": {
         tool: null,
-        reasoningByComplexity: {
-          low: "low",
-          medium: "medium",
-          high: "high"
-        },
+        reasoning: "xhigh",
         model: null,
         agent: null
+      },
+      "implement-task": {
+        tool: null,
+        reasoning: "medium",
+        model: null,
+        agent: null
+      },
+      "implement-task:low": {
+        reasoning: "low"
+      },
+      "implement-task:medium": {
+        reasoning: "medium"
+      },
+      "implement-task:high": {
+        reasoning: "high"
       },
       "review-task": {
         tool: null,
@@ -180,23 +270,20 @@ export const defaultSdlcConfig: SdlcConfig = {
         model: null,
         agent: null
       },
-      "address-review": {
-        tool: null,
-        reasoningByComplexity: {
-          low: "low",
-          medium: "medium",
-          high: "high"
-        },
-        model: null,
-        agent: null
+      "review-task:low": {
+        reasoning: "medium"
       },
-      "review-addressed-feedback": {
-        tool: null,
-        reasoning: "medium",
-        model: null,
-        agent: null
+      "review-task:medium": {
+        reasoning: "medium"
+      },
+      "review-task:high": {
+        reasoning: "medium"
       }
     }
+  },
+  notifications: {
+    enabled: true,
+    channels: []
   }
 };
 
@@ -205,6 +292,7 @@ export async function loadSdlcConfig(workspaceRoot: string, options: { homeDir?:
   let merged: unknown = clone(defaultSdlcConfig);
   for (const file of files) {
     const parsed = await readConfigFile(file);
+    resetInheritedComplexityStages(merged, parsed);
     merged = deepMerge(merged, parsed);
   }
   const result = resolvedConfigSchema.safeParse(merged);
@@ -255,25 +343,83 @@ async function readConfigFile(filePath: string): Promise<unknown> {
   if (!result.success) {
     throw new AppError("invalid_config", `${filePath} does not match the SDLC config schema`, { details: result.error.flatten() });
   }
-  return normalizeLegacyVariants(result.data);
+  return normalizeInputConfig(result.data);
 }
 
-function normalizeLegacyVariants(value: unknown): unknown {
+function normalizeInputConfig(value: unknown): unknown {
   if (!isPlainObject(value)) return value;
   const cloned = clone(value);
-  if (!isPlainObject(cloned.agent)) return cloned;
-  const stages = isPlainObject(cloned.agent.stages) ? Object.values(cloned.agent.stages) : [];
-  const recoveryEscalation =
-    isPlainObject(cloned.agent.recovery) && isPlainObject(cloned.agent.recovery.escalation) ? [cloned.agent.recovery.escalation] : [];
-  for (const stage of [...stages, ...recoveryEscalation]) {
-    if (!isPlainObject(stage) || !("variant" in stage)) continue;
+  if (isPlainObject(cloned.agent)) {
+    const stages = isPlainObject(cloned.agent.stages) ? cloned.agent.stages : null;
+    const recoveryEscalation =
+      isPlainObject(cloned.agent.recovery) && isPlainObject(cloned.agent.recovery.escalation) ? [cloned.agent.recovery.escalation] : [];
+    if (stages) {
+      normalizeLegacyComplexityStages(stages, "implement-task");
+      normalizeLegacyComplexityStages(stages, "review-task");
+      delete stages["address-review"];
+      delete stages["review-addressed-feedback"];
+    }
+    for (const stage of [...(stages ? Object.values(stages) : []), ...recoveryEscalation]) {
+      normalizeStageAliases(stage);
+    }
+  }
+  if (isPlainObject(cloned.notifications) && Array.isArray(cloned.notifications.channels)) {
+    cloned.notifications.channels = cloned.notifications.channels.map(normalizeNotificationChannel);
+  }
+  return cloned;
+}
+
+function normalizeNotificationChannel(channel: unknown): unknown {
+  if (!isPlainObject(channel) || channel.type !== "telegram") return channel;
+  return {
+    apiBaseUrl: "https://api.telegram.org",
+    timeoutMs: 10000,
+    parseMode: null,
+    disableNotification: false,
+    ...channel,
+    chatId: typeof channel.chatId === "number" ? String(channel.chatId) : channel.chatId
+  };
+}
+
+function normalizeStageAliases(stage: unknown): void {
+  if (!isPlainObject(stage)) return;
+  if ("variant" in stage) {
     const variant = typeof stage.variant === "string" ? stage.variant : null;
     if (!stage.reasoning && variant) {
       stage.reasoning = reasoningFromLegacyVariant(variant);
     }
     delete stage.variant;
   }
-  return cloned;
+  delete stage.reasoningByComplexity;
+}
+
+function normalizeLegacyComplexityStages(stages: Record<string, unknown>, stageKey: "implement-task" | "review-task"): void {
+  const stage = stages[stageKey];
+  if (!isPlainObject(stage) || !isPlainObject(stage.reasoningByComplexity)) return;
+  for (const complexity of ["low", "medium", "high"] as const) {
+    const reasoning = stage.reasoningByComplexity[complexity];
+    if (typeof reasoning !== "string") continue;
+    const complexityKey = `${stageKey}:${complexity}`;
+    const existing = isPlainObject(stages[complexityKey]) ? stages[complexityKey] : {};
+    stages[complexityKey] = deepMerge({ reasoning }, existing);
+  }
+}
+
+function resetInheritedComplexityStages(base: unknown, override: unknown): void {
+  if (!isPlainObject(base) || !isPlainObject(override)) return;
+  const baseAgent = base.agent;
+  const overrideAgent = override.agent;
+  if (!isPlainObject(baseAgent) || !isPlainObject(overrideAgent)) return;
+  const baseStages = baseAgent.stages;
+  const overrideStages = overrideAgent.stages;
+  if (!isPlainObject(baseStages) || !isPlainObject(overrideStages)) return;
+  for (const stageKey of ["implement-task", "review-task"] as const) {
+    if (!(stageKey in overrideStages)) continue;
+    for (const complexity of ["low", "medium", "high"] as const) {
+      const complexityKey = `${stageKey}:${complexity}`;
+      if (!(complexityKey in overrideStages)) delete baseStages[complexityKey];
+    }
+  }
 }
 
 function reasoningFromLegacyVariant(variant: string): ReasoningEffort {

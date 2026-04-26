@@ -13,14 +13,16 @@ export const taskStatuses = [
   "cancelled"
 ] as const;
 
-export const workActions = ["specify-story", "implement-task", "review-task", "address-review", "review-addressed-feedback"] as const;
+export const workActions = ["specify-story", "plan-task", "implement-task", "review-task", "address-review", "review-addressed-feedback"] as const;
 export const taskComplexities = ["low", "medium", "high"] as const;
+export const agentSessionGroups = ["specify", "plan", "implement", "review", "escalation"] as const;
 
 export type EpicStatus = (typeof epicStatuses)[number];
 export type StoryStatus = (typeof storyStatuses)[number];
 export type TaskStatus = (typeof taskStatuses)[number];
 export type WorkAction = (typeof workActions)[number];
 export type TaskComplexity = (typeof taskComplexities)[number];
+export type AgentSessionGroup = (typeof agentSessionGroups)[number];
 export type TaskWorkAction = Exclude<WorkAction, "specify-story">;
 export type EntityType = "story" | "task";
 
@@ -60,6 +62,7 @@ export type TaskRecord = {
   storyId?: number;
   status: TaskStatus;
   complexity?: TaskComplexity;
+  plannedAt?: string;
   files: {
     task: string;
   };
@@ -77,6 +80,15 @@ export type ActiveRun = {
     tool: (typeof agentTools)[number];
     sessionId: string;
   };
+  agentSessions?: Partial<
+    Record<
+      AgentSessionGroup,
+      {
+        tool: (typeof agentTools)[number];
+        sessionId: string;
+      }
+    >
+  >;
   codexThreadId?: string;
   startedAt: string;
   updatedAt: string;
@@ -110,6 +122,41 @@ const activeRunSchema = z.object({
       tool: z.enum(agentTools),
       sessionId: z.string().min(1)
     })
+    .optional(),
+  agentSessions: z
+    .object({
+      specify: z
+        .object({
+          tool: z.enum(agentTools),
+          sessionId: z.string().min(1)
+        })
+        .optional(),
+      plan: z
+        .object({
+          tool: z.enum(agentTools),
+          sessionId: z.string().min(1)
+        })
+        .optional(),
+      implement: z
+        .object({
+          tool: z.enum(agentTools),
+          sessionId: z.string().min(1)
+        })
+        .optional(),
+      review: z
+        .object({
+          tool: z.enum(agentTools),
+          sessionId: z.string().min(1)
+        })
+        .optional(),
+      escalation: z
+        .object({
+          tool: z.enum(agentTools),
+          sessionId: z.string().min(1)
+        })
+        .optional()
+    })
+    .strict()
     .optional(),
   codexThreadId: z.string().optional(),
   startedAt: z.string(),
@@ -147,6 +194,7 @@ const taskSchema = z.object({
   storyId: z.number().int().positive().optional(),
   status: z.enum(taskStatuses),
   complexity: z.enum(taskComplexities).optional(),
+  plannedAt: z.string().optional(),
   files: z.object({
     task: z.string().min(1)
   }),
@@ -181,13 +229,14 @@ export type WorkItem =
     }
   | {
       type: "task";
-      action: "implement-task" | "review-task" | "address-review" | "review-addressed-feedback";
+      action: "plan-task" | "implement-task" | "review-task" | "address-review" | "review-addressed-feedback";
       id: number;
       epicId: number;
       storyId?: number;
       title: string;
       status: TaskStatus;
       complexity?: TaskComplexity;
+      plannedAt?: string;
       ready: boolean;
       blockedBy: DependencyRef[];
     };
@@ -240,4 +289,18 @@ export function actionForTaskStatus(status: TaskStatus): TaskWorkAction | null {
   if (status === "change-requested") return "address-review";
   if (status === "addressed-feedback") return "review-addressed-feedback";
   return null;
+}
+
+export function actionForTask(task: { status: TaskStatus; complexity?: TaskComplexity; plannedAt?: string }): TaskWorkAction | null {
+  if ((task.status === "open" || task.status === "in-progress") && task.complexity === "high" && !task.plannedAt) {
+    return "plan-task";
+  }
+  return actionForTaskStatus(task.status);
+}
+
+export function agentSessionGroupForAction(action: WorkAction): AgentSessionGroup {
+  if (action === "specify-story") return "specify";
+  if (action === "plan-task") return "plan";
+  if (action === "review-task" || action === "review-addressed-feedback") return "review";
+  return "implement";
 }

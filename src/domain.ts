@@ -5,7 +5,8 @@ import type { AgentSession } from "./agentProviders.js";
 import { assertFound, fail } from "./errors.js";
 import { appendMarkdownNote, appendTaskNote, heading, headingWithBody, parseMarkdownTitle, readOptionalFile, writeNewMarkdown } from "./markdown.js";
 import {
-  actionForTaskStatus,
+  actionForTask,
+  agentSessionGroupForAction,
   createInitialData,
   epicStatuses,
   storyStatuses,
@@ -13,6 +14,7 @@ import {
   taskStatuses,
   taskTransitions,
   type ActiveRun,
+  type AgentSessionGroup,
   type DependencyRef,
   type EntityType,
   type EpicRecord,
@@ -342,6 +344,23 @@ export class SdlcService {
     });
   }
 
+  async markTaskPlanned(id: number) {
+    return this.withMutation(async () => {
+    const workspace = await loadWorkspace(this.cwd);
+    const task = this.getTask(workspace.data, id);
+    if (task.status !== "open" && task.status !== "in-progress") {
+      fail("invalid_task_status", `Task ${id} cannot be marked planned from status ${task.status}.`);
+    }
+    const now = this.timestamp();
+    task.status = "in-progress";
+    task.plannedAt = task.plannedAt ?? now;
+    task.updatedAt = now;
+    await this.updateDerivedStoryStatus(workspace.data, task.storyId);
+    await writeData(workspace.root, workspace.data);
+    return this.presentTask(workspace.root, workspace.data, task);
+    });
+  }
+
   async showContext(options: { epicId?: number; storyId?: number }) {
     return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
@@ -417,7 +436,7 @@ export class SdlcService {
       await this.claim(workspace, result.item);
       if (result.item.type === "task" && result.item.status === "open") {
         result.item.status = "in-progress";
-        result.item.action = "implement-task";
+        if (result.item.action !== "plan-task") result.item.action = "implement-task";
       }
       result.activeRun = workspace.data.activeRun;
       await writeData(workspace.root, workspace.data);
@@ -481,11 +500,18 @@ export class SdlcService {
     });
   }
 
-  async setActiveRunAgentSession(session: AgentSession) {
+  async setActiveRunAgentSession(session: AgentSession, group?: AgentSessionGroup) {
     return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);
     if (!workspace.data.activeRun) return null;
-    workspace.data.activeRun.agentSession = session;
+    const targetGroup = group ?? agentSessionGroupForAction(workspace.data.activeRun.action);
+    workspace.data.activeRun.agentSessions = {
+      ...workspace.data.activeRun.agentSessions,
+      [targetGroup]: session
+    };
+    if (targetGroup === agentSessionGroupForAction(workspace.data.activeRun.action)) {
+      workspace.data.activeRun.agentSession = session;
+    }
     delete workspace.data.activeRun.codexThreadId;
     workspace.data.activeRun.updatedAt = this.timestamp();
     await writeData(workspace.root, workspace.data);
@@ -601,7 +627,7 @@ export class SdlcService {
       .sort(byId)) {
       const blockedBy = await this.blockedBy(workspace.data, { type: "task", id: task.id });
       if (blockedBy.length === 0 && !this.hasCancelledParent(workspace.data, task)) {
-        const action = actionForTaskStatus(task.status);
+        const action = actionForTask(task);
         if (!action) continue;
         const item: WorkItem = {
           type: "task",
@@ -612,6 +638,7 @@ export class SdlcService {
           title: await parseMarkdownTitle(workspace.root, task.files.task, `Task ${task.id}`),
           status: task.status,
           complexity: task.complexity ?? "medium",
+          plannedAt: task.plannedAt,
           ready: true,
           blockedBy
         };
@@ -636,7 +663,7 @@ export class SdlcService {
       };
     }
     const task = this.getTask(workspace.data, activeRun.itemId);
-    const action = actionForTaskStatus(task.status) ?? completedActiveTaskAction(task.status, activeRun.action);
+    const action = activeRun.action === "plan-task" ? "plan-task" : actionForTask(task) ?? completedActiveTaskAction(task.status, activeRun.action);
     if (!action) fail("invalid_active_run", `Active run action ${activeRun.action} does not match task ${task.id}.`);
     return {
       type: "task",
@@ -647,6 +674,7 @@ export class SdlcService {
       title: await parseMarkdownTitle(workspace.root, task.files.task, `Task ${task.id}`),
       status: task.status,
       complexity: task.complexity ?? "medium",
+      plannedAt: task.plannedAt,
       ready: true,
       blockedBy: []
     };
@@ -655,6 +683,9 @@ export class SdlcService {
   private async claim(workspace: Workspace, item: WorkItem): Promise<void> {
     const now = this.timestamp();
     const previous = workspace.data.activeRun;
+    const previousSessions = sessionsFromActiveRun(previous);
+    const currentGroup = agentSessionGroupForAction(item.action);
+    const currentSession = previousSessions[currentGroup];
     workspace.data.activeRun = {
       itemType: item.type,
       itemId: item.id,
@@ -663,8 +694,8 @@ export class SdlcService {
       startedAt: previous?.startedAt ?? now,
       updatedAt: now
     };
-    if (previous?.agentSession) workspace.data.activeRun.agentSession = previous.agentSession;
-    if (previous?.codexThreadId) workspace.data.activeRun.codexThreadId = previous.codexThreadId;
+    if (Object.keys(previousSessions).length > 0) workspace.data.activeRun.agentSessions = previousSessions;
+    if (currentSession) workspace.data.activeRun.agentSession = currentSession;
     if (item.type === "task" && item.status === "open") {
       const task = this.getTask(workspace.data, item.id);
       task.status = "in-progress";
@@ -765,6 +796,8 @@ export class SdlcService {
       title: await parseMarkdownTitle(root, task.files.task, `Task ${task.id}`),
       status: task.status,
       complexity: task.complexity ?? "medium",
+      plannedAt: task.plannedAt,
+      planned: Boolean(task.plannedAt),
       files: task.files,
       dependsOn: task.dependsOn,
       ready: blockedBy.length === 0 && !this.hasCancelledParent(data, task),
@@ -873,8 +906,19 @@ function byId<T extends { id: number }>(left: T, right: T): number {
 }
 
 function completedActiveTaskAction(status: TaskStatus, action: WorkAction): TaskWorkAction | null {
+  if (status === "in-progress" && action === "plan-task") return action;
   if (status === "done" && (action === "review-task" || action === "address-review" || action === "review-addressed-feedback")) return action;
   return null;
+}
+
+function sessionsFromActiveRun(activeRun: ActiveRun | null | undefined): Partial<Record<AgentSessionGroup, AgentSession>> {
+  if (!activeRun) return {};
+  const sessions: Partial<Record<AgentSessionGroup, AgentSession>> = { ...activeRun.agentSessions };
+  const legacySession = activeRun.agentSession ?? (activeRun.codexThreadId ? { tool: "codex" as const, sessionId: activeRun.codexThreadId } : undefined);
+  if (legacySession) {
+    sessions[agentSessionGroupForAction(activeRun.action)] ??= legacySession;
+  }
+  return sessions;
 }
 
 function sameRef(left: DependencyRef, right: DependencyRef): boolean {

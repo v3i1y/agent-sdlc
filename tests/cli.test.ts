@@ -166,6 +166,16 @@ describe("sdlc CLI", () => {
     expect(next.item).toMatchObject({ type: "task", id: 1, storyId: 1, action: "implement-task" });
   });
 
+  it("selects a planning action before implementing unplanned high-complexity tasks", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["task", "create", "--epic", "1", "--complexity", "high", "Implement risky change"], cwd);
+
+    const next = await jsonRun<{ item: { type: string; id: number; action: string; complexity: string } }>(["next", "--epic", "1"], cwd);
+
+    expect(next.item).toMatchObject({ type: "task", id: 1, action: "plan-task", complexity: "high" });
+  });
+
   it("recovers ready in-progress tasks when activeRun is missing", async () => {
     const cwd = await tempRepo();
     await jsonRun(["epic", "create", "Build CLI"], cwd);

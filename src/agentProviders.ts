@@ -1,6 +1,6 @@
 import { fail } from "./errors.js";
 import type { AgentTool, ReasoningEffort, SdlcConfig, StageConfig } from "./config.js";
-import type { NextResult, TaskComplexity } from "./types.js";
+import { agentSessionGroupForAction, type AgentSessionGroup, type NextResult } from "./types.js";
 
 export type AgentSession = {
   tool: AgentTool;
@@ -40,15 +40,15 @@ export function buildAgentInvocation(
   resumedSession?: AgentSession,
   options: { stage?: StageConfig } = {}
 ): AgentInvocation {
-  const stage = options.stage ?? stageFor(config, item);
+  const stage = options.stage ?? stageConfigFor(config, item);
   const tool = stage.tool ?? config.agent.tool;
-  const reasoningEffort = reasoningEffortFor(item, stage);
+  const reasoningEffort = reasoningEffortFor(stage);
   if (tool === "opencode") return buildOpenCodeInvocation(config, cwd, prompt, stage, reasoningEffort, resumedSession);
   return buildCodexInvocation(config, cwd, prompt, stage, reasoningEffort, resumedSession);
 }
 
 export function agentToolFor(config: SdlcConfig, item: NextResult["item"]): AgentTool {
-  return stageFor(config, item).tool ?? config.agent.tool;
+  return stageConfigFor(config, item).tool ?? config.agent.tool;
 }
 
 export function buildAgentRuntimeConfig(config: SdlcConfig, cwd: string, invocation: AgentInvocation): AgentRuntimeConfig {
@@ -84,10 +84,16 @@ export function parseAgentSession(tool: AgentTool, line: string): AgentSession |
 }
 
 export function activeRunSession(
-  activeRun: { agentSession?: AgentSession; codexThreadId?: string } | null | undefined,
-  tool: AgentTool
+  activeRun: { action?: NextResult["item"]["action"]; agentSession?: AgentSession; agentSessions?: Partial<Record<AgentSessionGroup, AgentSession>>; codexThreadId?: string } | null | undefined,
+  tool: AgentTool,
+  group?: AgentSessionGroup
 ): AgentSession | undefined {
   if (!activeRun) return undefined;
+  const targetGroup = group ?? (activeRun.action ? agentSessionGroupForAction(activeRun.action) : undefined);
+  const groupedSession = targetGroup ? activeRun.agentSessions?.[targetGroup] : undefined;
+  if (groupedSession?.tool === tool) return groupedSession;
+  const currentGroup = activeRun.action ? agentSessionGroupForAction(activeRun.action) : undefined;
+  if (targetGroup && currentGroup && targetGroup !== currentGroup) return undefined;
   if (activeRun.agentSession?.tool === tool) return activeRun.agentSession;
   if (tool === "codex" && activeRun.codexThreadId) return { tool: "codex", sessionId: activeRun.codexThreadId };
   return undefined;
@@ -206,18 +212,25 @@ function commandBase(config: SdlcConfig, fallback: AgentTool): string[] {
   return Array.isArray(config.agent.command) ? [...config.agent.command] : splitCommand(config.agent.command);
 }
 
-function stageFor(config: SdlcConfig, item: NextResult["item"]): StageConfig {
-  return config.agent.stages[item.action];
+export function stageConfigFor(config: SdlcConfig, item: NextResult["item"]): StageConfig {
+  const baseKey = stageKeyForAction(item.action);
+  const base = config.agent.stages[baseKey];
+  if (item.type !== "task" || (baseKey !== "implement-task" && baseKey !== "review-task")) return base;
+  const complexity = item.complexity ?? "medium";
+  const complexityKey = `${baseKey}:${complexity}` as const;
+  const override = config.agent.stages[complexityKey];
+  return override ? { ...base, ...override } : base;
 }
 
-function reasoningEffortFor(item: NextResult["item"], stage: StageConfig): ReasoningEffort | null {
+function reasoningEffortFor(stage: StageConfig): ReasoningEffort | null {
   if ("reasoning" in stage) return stage.reasoning ?? null;
-  if (item.type === "task") return reasoningEffortForComplexity(item.complexity ?? "medium", stage);
   return "medium";
 }
 
-function reasoningEffortForComplexity(complexity: TaskComplexity, stage: StageConfig): ReasoningEffort {
-  return stage.reasoningByComplexity?.[complexity] ?? "medium";
+function stageKeyForAction(action: NextResult["item"]["action"]): "specify-story" | "plan-task" | "implement-task" | "review-task" {
+  if (action === "address-review") return "implement-task";
+  if (action === "review-addressed-feedback") return "review-task";
+  return action;
 }
 
 function openCodeVariantFor(reasoningEffort: ReasoningEffort): string {

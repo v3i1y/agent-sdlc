@@ -746,7 +746,75 @@ Options:
 - `--no-log-runs`: Disable `.sdlc/runs` prompt and event logs.
 - `--json`: Print structured loop events.
 
-Agent provider configuration is optional and lives in `.sdlcrc.yml` or `.sdlcrc.yaml`. The CLI starts with hard-coded defaults, applies `~/.sdlcrc.yml` or `~/.sdlcrc.yaml`, then applies the workspace-root config file. Supported providers are `codex` and `opencode`; Codex is the default.
+Agent provider configuration is optional and lives in `.sdlcrc.yml` or `.sdlcrc.yaml`. The CLI starts with hard-coded defaults, applies `~/.sdlcrc.yml` or `~/.sdlcrc.yaml`, then applies the workspace-root config file. Supported providers are `codex` and `opencode`; Codex is the default. Configurable stages are `specify-story`, `plan-task`, `implement-task`, and `review-task`, so planning, coding, and review can use different tools, models, or agent profiles. `address-review` always uses the resolved `implement-task` stage, and `review-addressed-feedback` always uses the resolved `review-task` stage.
+
+Task implementation and review stages can be overridden by complexity with stage keys such as `implement-task:low`, `implement-task:medium`, `implement-task:high`, `review-task:low`, `review-task:medium`, and `review-task:high`. A base stage key is the default for that stage; complexity keys are shallow overrides that can change any agent setting, including tool, model, agent profile, or reasoning.
+
+```yaml
+agent:
+  stages:
+    implement-task:
+      tool: opencode
+      model: openrouter/moonshotai/kimi-k2.6
+      reasoning: null
+    implement-task:high:
+      tool: codex
+      model: gpt-5.5
+      reasoning: high
+    review-task:
+      tool: codex
+      model: gpt-5.5
+      reasoning: medium
+```
+
+### Run Completion Notifications
+
+Long-running `sdlc start` runs should send a final update to every configured communication channel when the full run finishes, finds no work, is interrupted, or fails.
+
+Notification configuration is optional and uses the same `.sdlcrc.yml` merge order as agent configuration. Defaults should keep notifications enabled with no channels configured, so fresh workspaces never attempt network calls unless the user adds channels.
+
+For v1, Telegram is the only supported channel:
+
+```yaml
+notifications:
+  enabled: true
+  channels:
+    - type: telegram
+      name: personal
+      botTokenEnv: TELEGRAM_BOT_TOKEN
+      chatIdEnv: TELEGRAM_CHAT_ID
+      # botToken and chatId may be configured directly instead.
+      apiBaseUrl: https://api.telegram.org
+      timeoutMs: 10000
+      parseMode: null
+      disableNotification: false
+```
+
+Notification behavior:
+
+- Send one final message per channel with repository name, epic ID, run status, iteration count, and failure details when present.
+- Fan out to all configured channels; one failed channel should not stop delivery to the others.
+- Surface notification success or failure in the human progress stream without dumping a final JSON payload.
+- Do not send notifications for `--dry-run` or `--prompt-only`.
+
+### Active Escalation
+
+```bash
+sdlc escalate "help: I am trying to do ..., it fails with ..., and I tried ..."
+```
+
+Runs the configured escalation agent for the current `activeRun` without taking over the primary implementation/review session.
+
+The command should:
+
+- Require an active run.
+- Use `agent.recovery.escalation` as the escalation profile.
+- Generate a fresh escalation prompt with the active work item, bounded context packet, task/story/epic docs, and the caller's message.
+- Tell the escalation agent to solve the focused blocker, stay in scope, avoid committing, and avoid changing SDLC status or clearing `activeRun`.
+- Store the nested escalation session under `activeRun.agentSessions.escalation`.
+- Stream progress with the same human-oriented UI as `sdlc start`.
+
+When the effective implementation/planning agent differs from the escalation profile by tool, model, agent profile, or reasoning, generated task prompts should mention that blocked agents may call `sdlc escalate "<what failed and what was tried>"`.
 
 ## Agent Workflow Requirements
 
@@ -785,9 +853,23 @@ When `sdlc next --epic <epic-id>` returns an open story, the generated agent pro
 
 The story expansion agent should not implement the tasks it creates.
 
+### High-Complexity Task Planning Workflow
+
+When the next item is a high-complexity open or in-progress task without a recorded plan, the generated agent prompt should instruct the agent to:
+
+1. Use the generated context packet for the linked epic requirements, epic design, task document, story specification, and shared context.
+2. Open referenced source files only when an excerpt is truncated, ambiguous, task-critical, or needs exact surrounding context.
+3. Inspect relevant implementation files and tests before writing the plan.
+4. Append an implementation plan to `task.md`.
+5. Include approach summary, files likely to change, step-by-step execution plan, verification plan, and risks or assumptions.
+6. Do not implement code in the planning stage.
+7. Leave the task `in-progress` and leave planning changes uncommitted.
+
+After the planning agent completes, `sdlc start` records the task as planned and selects the same task for the `implement-task` action. The planning action should be separately configurable from the implementation action.
+
 ### Open Task Workflow
 
-When the next item is an open task, the generated agent prompt should instruct the agent to:
+When the next item is an open task that does not require planning, or an in-progress high-complexity task with a recorded plan, the generated agent prompt should instruct the agent to:
 
 1. Inspect available work:
 
@@ -803,13 +885,13 @@ When the next item is an open task, the generated agent prompt should instruct t
 
 3. Use the generated context packet for the linked epic requirements, epic design, task document, story specification, and shared context. Open referenced source files only when an excerpt is truncated, ambiguous, task-critical, or needs exact surrounding context.
 
-4. When the task complexity is `high`, append an implementation plan to `task.md` before editing code. The plan should cover approach summary, files likely to change, step-by-step execution plan, verification plan, and risks or assumptions.
+4. If `task.md` includes an implementation plan, use it as guidance and adapt only when the codebase requires it.
 
 5. Implement the task.
 
 6. Run verification commands listed in `task.md`.
 
-7. Add a note with implementation summary and verification results. If the implementation differs materially from the plan, explain why:
+7. Add a note with implementation summary and a clearly labeled `Verification Handoff`. The handoff should list exact commands or checks run, pass/fail/skip status for each, important output or failure summaries, and any unverified areas or risks. If the implementation differs materially from the plan, explain why:
 
    ```bash
    sdlc task note <task-id> --file /tmp/task-note.md
@@ -832,10 +914,12 @@ When the next item is a `to-be-reviewed` task, the generated agent prompt should
 1. Review the uncommitted work left by the previous implementation agent.
 2. Use the generated context packet for the epic requirements, epic design, task document, story specification, and shared context. Open referenced source files only when more source context is needed.
 3. Check whether the implementation satisfies the task.
-4. Run appropriate verification when practical.
-5. Append review notes to `task.md`.
-6. If there is high-priority feedback, move the task to `change-requested` and leave the work uncommitted.
-7. If there is no high-priority feedback, move the task to `done` and commit the implementation, task Markdown update, and `.sdlc/data.json`.
+4. Read the implementation agent's `Verification Handoff` in `task.md` and treat recorded passing checks as already performed.
+5. Do not rerun verification that the implementation agent already recorded as passing unless the handoff is missing, stale, failed, incomplete, suspicious, or the reviewer changes code.
+6. Run only targeted additional verification needed for review confidence or uncovered risk.
+7. Append review notes to `task.md`, including whether the verification handoff was accepted or additional checks were run.
+8. If there is high-priority feedback, move the task to `change-requested` and leave the work uncommitted.
+9. If there is no high-priority feedback, move the task to `done` and commit the implementation, task Markdown update, and `.sdlc/data.json`.
 
 Review agents should focus on correctness, regressions, missing tests, and scope control. Minor suggestions that do not block acceptance can be recorded as follow-up tasks instead of blocking the task.
 
@@ -848,11 +932,14 @@ When the next item is a `change-requested` task, the generated agent prompt shou
 3. Reject feedback only when it is clearly incorrect, obsolete, contradictory, or outside the task's scope.
 4. When rejecting feedback, append a short rationale to `task.md`.
 5. Create follow-up tasks for valid but out-of-scope work.
-6. Run appropriate verification.
-7. Move the task to `done`.
-8. Commit the final implementation, task Markdown update, and `.sdlc/data.json`.
+6. Run appropriate verification for the feedback changes.
+7. Add an addressed-feedback `Verification Handoff` to `task.md` with exact checks and any remaining risk.
+8. Move the task to `addressed-feedback`.
+9. Leave changes uncommitted for the addressed-feedback review stage.
 
-The change-request agent should default to applying feedback. Rejection should be explicit and justified in the task document.
+The change-request agent should default to applying feedback. Rejection should be explicit and justified in the task document. `address-review` should resume the original implementation session when the configured tool matches, using a compact transition prompt with the latest task notes instead of replaying the full context packet.
+
+`review-addressed-feedback` should resume the original review session when the configured tool matches, using a compact transition prompt with the addressed-feedback notes instead of replaying the full context packet.
 
 ## Prompt Generation Requirements
 
@@ -872,15 +959,19 @@ Every generated prompt should include:
 - A scope-control instruction: do not expand the task beyond its stated scope; create new tasks for newly discovered work.
 - An instruction to use relevant agent skills or local project conventions when applicable.
 - An instruction to treat the context packet as the starting point and avoid mechanically re-reading files unless more source context is needed.
+- An instruction to use `sdlc` commands for normal SDLC state inspection and mutation instead of reading or editing `.sdlc/data.json` directly, except when diagnosing validation or corruption issues.
+- A reminder that CLI entity IDs are numeric, while path segments such as `story-8` or `task-12.md` are file names.
+- When active escalation is available, an instruction that a genuinely blocked planning, implementation, or change-request agent may call `sdlc escalate`.
 - Embedded `sdlc --plain agent help` output so command and workflow guidance is available without an extra tool call.
 
 Required prompt actions:
 
-- `specify-story`: For an open story. Write the full technical specification, create implementation-ready tasks with acceptance criteria and verification guidance, update story status, and commit.
-- `implement-task`: For an open task. Implement the task, append implementation notes, move it to `to-be-reviewed`, and leave changes uncommitted. For `high` complexity tasks, first append a concise implementation plan to `task.md`.
-- `review-task`: For a `to-be-reviewed` task. Review uncommitted work, append review notes, then either move to `change-requested` or move to `done` and commit.
-- `address-review`: For a `change-requested` task. Apply or explicitly reject feedback, append rationale when needed, move to `addressed-feedback`, and leave changes uncommitted.
-- `review-addressed-feedback`: For an `addressed-feedback` task. Re-review the addressed concerns. If problems remain, the reviewer fixes them directly within scope instead of opening another change-request loop, then moves the task to `done` and commits.
+- `specify-story`: For an open story. Write the full technical specification, create implementation-ready tasks with acceptance criteria and verification guidance using `sdlc task create --story <story-id> --complexity <low|medium|high> --body-file <file> <title>`, add ordering dependencies with `sdlc task depends add` when needed, run `sdlc validate`, update story status, and commit.
+- `plan-task`: For a high-complexity open or in-progress task without a recorded plan. Append a concise implementation plan to `task.md`, do not implement code, and leave changes uncommitted for the implementation stage.
+- `implement-task`: For an open task that does not need planning, or an in-progress task with a recorded plan. Implement the task, append implementation notes with a `Verification Handoff`, move it to `to-be-reviewed`, and leave changes uncommitted.
+- `review-task`: For a `to-be-reviewed` task. Review uncommitted work, use the implementation verification handoff instead of rerunning already documented passing checks, append review notes, then either move to `change-requested` or move to `done` and commit.
+- `address-review`: For a `change-requested` task. Apply or explicitly reject feedback, append rationale and an addressed-feedback verification handoff when needed, move to `addressed-feedback`, and leave changes uncommitted.
+- `review-addressed-feedback`: For an `addressed-feedback` task. Re-review the addressed concerns, use the addressed-feedback handoff when adequate, fix remaining problems directly within scope instead of opening another change-request loop, then move the task to `done` and commit.
 
 Example prompt header:
 

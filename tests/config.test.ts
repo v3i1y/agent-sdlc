@@ -15,8 +15,12 @@ describe("sdlc config", () => {
     expect(loaded.files).toEqual([]);
     expect(loaded.config.agent.tool).toBe("codex");
     expect(loaded.config.agent.stages["specify-story"].reasoning).toBe("xhigh");
+    expect(loaded.config.agent.stages["plan-task"].reasoning).toBe("xhigh");
+    expect(loaded.config.agent.stages["implement-task:high"]?.reasoning).toBe("high");
+    expect(loaded.config.agent.stages).not.toHaveProperty("address-review");
     expect(loaded.config.agent.recovery.retry.enabled).toBe(true);
     expect(loaded.config.agent.recovery.escalation).toMatchObject({ enabled: true, reasoning: "xhigh" });
+    expect(loaded.config.notifications).toEqual({ enabled: true, channels: [] });
   });
 
   it("applies home config before project config and replaces arrays", async () => {
@@ -31,8 +35,15 @@ describe("sdlc config", () => {
     - --home
   stages:
     implement-task:
-      reasoningByComplexity:
-        medium: low
+      model: default/model
+    implement-task:medium:
+      reasoning: low
+notifications:
+  channels:
+    - type: telegram
+      name: home
+      botTokenEnv: HOME_BOT_TOKEN
+      chatIdEnv: HOME_CHAT_ID
 `,
       "utf8"
     );
@@ -42,9 +53,15 @@ describe("sdlc config", () => {
   args:
     - --project
   stages:
-    implement-task:
-      reasoningByComplexity:
-        high: xhigh
+    implement-task:high:
+      reasoning: xhigh
+      model: high/model
+notifications:
+  channels:
+    - type: telegram
+      name: project
+      botToken: project-token
+      chatId: 12345
 `,
       "utf8"
     );
@@ -53,11 +70,45 @@ describe("sdlc config", () => {
 
     expect(loaded.config.agent.tool).toBe("opencode");
     expect(loaded.config.agent.args).toEqual(["--project"]);
-    expect(loaded.config.agent.stages["implement-task"].reasoningByComplexity).toMatchObject({
-      low: "low",
-      medium: "low",
-      high: "xhigh"
-    });
+    expect(loaded.config.agent.stages["implement-task"].model).toBe("default/model");
+    expect(loaded.config.agent.stages["implement-task:medium"]?.reasoning).toBe("low");
+    expect(loaded.config.agent.stages["implement-task:high"]).toMatchObject({ reasoning: "xhigh", model: "high/model" });
+    expect(loaded.config.notifications.channels).toEqual([
+      {
+        type: "telegram",
+        name: "project",
+        botToken: "project-token",
+        chatId: "12345",
+        apiBaseUrl: "https://api.telegram.org",
+        timeoutMs: 10000,
+        parseMode: null,
+        disableNotification: false
+      }
+    ]);
+  });
+
+  it("normalizes legacy reasoningByComplexity into complexity stage overrides", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["init"], cwd);
+    await fs.writeFile(
+      path.join(cwd, ".sdlcrc.yml"),
+      `agent:
+  stages:
+    implement-task:
+      reasoningByComplexity:
+        low: low
+        high: xhigh
+    address-review:
+      reasoning: high
+`,
+      "utf8"
+    );
+
+    const loaded = await loadSdlcConfig(cwd, { homeDir: await tempHome() });
+
+    expect(loaded.config.agent.stages["implement-task:low"]?.reasoning).toBe("low");
+    expect(loaded.config.agent.stages["implement-task:high"]?.reasoning).toBe("xhigh");
+    expect(loaded.config.agent.stages).not.toHaveProperty("address-review");
   });
 
   it("loads recovery escalation overrides", async () => {
