@@ -50,6 +50,10 @@ export type SdlcConfig = {
       retry: {
         enabled: boolean;
       };
+      contextOverflow: {
+        enabled: boolean;
+        maxAttempts: number;
+      };
       escalation: StageConfig & {
         enabled: boolean;
       };
@@ -150,6 +154,13 @@ const partialConfigSchema = z
               })
               .strict()
               .optional(),
+            contextOverflow: z
+              .object({
+                enabled: z.boolean().optional(),
+                maxAttempts: z.number().int().min(0).optional()
+              })
+              .strict()
+              .optional(),
             escalation: inputRecoveryEscalationSchema.optional()
           })
           .strict()
@@ -196,6 +207,10 @@ const resolvedConfigSchema = z.object({
       retry: z.object({
         enabled: z.boolean()
       }),
+      contextOverflow: z.object({
+        enabled: z.boolean(),
+        maxAttempts: z.number().int().min(0)
+      }),
       escalation: recoveryEscalationSchema
     }),
     stages: z.object({
@@ -227,6 +242,10 @@ export const defaultSdlcConfig: SdlcConfig = {
     recovery: {
       retry: {
         enabled: true
+      },
+      contextOverflow: {
+        enabled: true,
+        maxAttempts: 1
       },
       escalation: {
         enabled: true,

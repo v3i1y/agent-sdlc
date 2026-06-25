@@ -233,6 +233,32 @@ describe("sdlc start automation", () => {
     expect(data.tasks["1"]?.status).toBe("to-be-reviewed");
   });
 
+  it("starts a fresh compact continuation thread after context window overflow", async () => {
+    const cwd = await tempRepo();
+    const fakeCodex = await writeFakeContextOverflowCodex(cwd);
+    await writeSdlcConfig(cwd, "codex", fakeCodex);
+    await jsonRun(["epic", "create", "Build CLI"], cwd);
+    await jsonRun(["task", "create", "--epic", "1", "Implement feature"], cwd);
+    await commitAll(cwd);
+
+    const events = await jsonRun<Array<StartEventLike>>(["start", "--epic", "1", "--once", "--events"], cwd);
+    const data = await readJson<{ activeRun: { agentSession?: { tool: string; sessionId: string } } | null; tasks: Record<string, { status: string }> }>(
+      path.join(cwd, ".sdlc/data.json")
+    );
+    const recoveries = events.filter((event) => event.type === "agent-recovery");
+    const starts = events.filter((event) => event.type === "agent-start");
+
+    expect(recoveries.map((event) => event.mode)).toEqual(["context-overflow"]);
+    expect(starts).toHaveLength(2);
+    expect(starts[0]?.agentConfig?.resumedSession).toBeUndefined();
+    expect(starts[1]?.agentConfig?.resumedSession).toBeUndefined();
+    await expect(fs.readFile(path.join(cwd, recoveries[0]!.prompt!), "utf8")).resolves.toContain("# SDLC Context Overflow Continuation");
+    await expect(fs.readFile(path.join(cwd, recoveries[0]!.prompt!), "utf8")).resolves.toContain("Do not try to resume the exhausted session.");
+    await expect(fs.readFile(path.join(cwd, ".overflow-continuation-prompt.md"), "utf8")).resolves.toContain("SDLC Context Overflow Continuation");
+    expect(data.tasks["1"]?.status).toBe("to-be-reviewed");
+    expect(data.activeRun?.agentSession).toEqual({ tool: "codex", sessionId: "fresh-thread" });
+  });
+
   it("prints specific agent item details without truncating visible output", async () => {
     const cwd = await tempRepo();
     const fakeCodex = await writeFakeCodex(cwd);
@@ -636,6 +662,69 @@ if (prompt.includes("Action: implement-task") || prompt.includes("SDLC Recovery 
   }
   await fs.writeFile(dataPath, JSON.stringify(data, null, 2) + "\\n");
 }
+`,
+    { mode: 0o755 }
+  );
+  await fs.chmod(fakeCodex, 0o755);
+  return fakeCodex;
+}
+
+async function writeFakeContextOverflowCodex(cwd: string): Promise<string> {
+  const binDir = path.join(cwd, "bin");
+  await fs.mkdir(binDir, { recursive: true });
+  const fakeCodex = path.join(binDir, "fake-context-overflow-codex.mjs");
+  await fs.writeFile(
+    fakeCodex,
+    `#!/usr/bin/env node
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+const prompt = await new Promise((resolve) => {
+  let value = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => value += chunk);
+  process.stdin.on("end", () => resolve(value));
+});
+
+const markerPath = path.join(process.cwd(), ".overflow-count");
+const dataPath = path.join(process.cwd(), ".sdlc", "data.json");
+let count = 0;
+try {
+  count = Number(await fs.readFile(markerPath, "utf8"));
+} catch {
+  count = 0;
+}
+await fs.writeFile(markerPath, String(count + 1), "utf8");
+
+if (count === 0) {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "exhausted-thread" }));
+  console.error("Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.");
+  process.exit(1);
+}
+
+console.log(JSON.stringify({ type: "thread.started", thread_id: "fresh-thread" }));
+await fs.writeFile(path.join(process.cwd(), ".overflow-continuation-prompt.md"), prompt);
+if (!prompt.includes("# SDLC Context Overflow Continuation")) {
+  console.error("expected compact continuation prompt");
+  process.exit(2);
+}
+
+async function waitForFreshSession() {
+  for (let index = 0; index < 80; index++) {
+    const current = JSON.parse(await fs.readFile(dataPath, "utf8"));
+    if (current.activeRun?.agentSession?.sessionId === "fresh-thread") return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+await waitForFreshSession();
+const data = JSON.parse(await fs.readFile(dataPath, "utf8"));
+await fs.writeFile(path.join(process.cwd(), "implementation.txt"), "implemented after context overflow\\n");
+await fs.appendFile(path.join(process.cwd(), data.tasks["1"].files.task), "\\n### Verification Handoff\\n\\n- pass: fake overflow continuation verification\\n");
+data.tasks["1"].status = "to-be-reviewed";
+data.tasks["1"].updatedAt = "2026-01-01T00:00:00.000Z";
+await fs.writeFile(dataPath, JSON.stringify(data, null, 2) + "\\n");
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "continued after context overflow" } }));
 `,
     { mode: 0o755 }
   );

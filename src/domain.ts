@@ -523,6 +523,23 @@ export class SdlcService {
     return this.setActiveRunAgentSession({ tool: "codex", sessionId: threadId });
   }
 
+  async clearActiveRunAgentSession(group: AgentSessionGroup) {
+    return this.withMutation(async () => {
+    const workspace = await loadWorkspace(this.cwd);
+    if (!workspace.data.activeRun) return null;
+    const sessions = { ...workspace.data.activeRun.agentSessions };
+    delete sessions[group];
+    workspace.data.activeRun.agentSessions = sessions;
+    if (group === agentSessionGroupForAction(workspace.data.activeRun.action)) {
+      delete workspace.data.activeRun.agentSession;
+    }
+    delete workspace.data.activeRun.codexThreadId;
+    workspace.data.activeRun.updatedAt = this.timestamp();
+    await writeData(workspace.root, workspace.data);
+    return workspace.data.activeRun;
+    });
+  }
+
   async clearActiveRun() {
     return this.withMutation(async () => {
     const workspace = await loadWorkspace(this.cwd);

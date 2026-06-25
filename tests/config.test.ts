@@ -132,6 +132,7 @@ notifications:
     const loaded = await loadSdlcConfig(cwd, { homeDir: await tempHome() });
 
     expect(loaded.config.agent.recovery.retry.enabled).toBe(false);
+    expect(loaded.config.agent.recovery.contextOverflow).toMatchObject({ enabled: true, maxAttempts: 1 });
     expect(loaded.config.agent.recovery.escalation).toMatchObject({
       enabled: true,
       tool: "opencode",
@@ -139,6 +140,25 @@ notifications:
       model: "openrouter/example/model",
       agent: "build"
     });
+  });
+
+  it("loads context overflow recovery overrides", async () => {
+    const cwd = await tempRepo();
+    await jsonRun(["init"], cwd);
+    await fs.writeFile(
+      path.join(cwd, ".sdlcrc.yml"),
+      `agent:
+  recovery:
+    contextOverflow:
+      enabled: false
+      maxAttempts: 0
+`,
+      "utf8"
+    );
+
+    const loaded = await loadSdlcConfig(cwd, { homeDir: await tempHome() });
+
+    expect(loaded.config.agent.recovery.contextOverflow).toEqual({ enabled: false, maxAttempts: 0 });
   });
 
   it("prefers .yml over .yaml at the same level", async () => {

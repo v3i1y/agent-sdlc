@@ -459,7 +459,7 @@ function formatStartProgress(event: StartEvent, plainMode = false): string {
     return `${start}\n${config}`;
   }
   if (event.type === "agent-recovery") {
-    const label = event.mode === "retry" ? "retrying same session" : "escalating";
+    const label = event.mode === "retry" ? "retrying same session" : event.mode === "context-overflow" ? "context window exhausted; starting compact continuation" : "escalating";
     const prompt = event.prompt ? ` prompt=${event.prompt}` : "";
     return `${formatWorkLine(event.work, style, `${style.sdlc("sdlc")} ${style.warn(label)} ${style.dim(event.reason)}${style.dim(prompt)}`)}\n`;
   }

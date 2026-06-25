@@ -42,7 +42,7 @@ export type StartEvent =
   | { type: "no-work"; epicId: number; iterations: number }
   | { type: "prompt"; iteration: number; work: NextResult["item"]; prompt: string }
   | { type: "agent-start"; iteration: number; work: NextResult["item"]; command: string[]; agentConfig: AgentRuntimeConfig; resumedSession?: AgentSession }
-  | { type: "agent-recovery"; iteration: number; work: NextResult["item"]; mode: "retry" | "escalation"; reason: string; prompt?: string }
+  | { type: "agent-recovery"; iteration: number; work: NextResult["item"]; mode: "retry" | "escalation" | "context-overflow"; reason: string; prompt?: string }
   | { type: "run-log"; iteration: number; work: NextResult["item"]; dir: string; prompt: string; events: string; agentConfig: AgentRuntimeConfig }
   | { type: "agent-session"; iteration: number; work: NextResult["item"]; session: AgentSession }
   | {
@@ -118,20 +118,54 @@ export async function startLoop(service: SdlcService, options: StartOptions): Pr
           agentConfig
         });
       }
-      const firstAttempt = await runAgentAttempt({
-        config,
-        root,
-        prompt,
-        next,
-        service,
-        events,
-        options,
-        iteration,
-        runLog,
-        resumedSession: currentSession,
-        sessionGroup
-      });
-      currentSession = firstAttempt.session ?? currentSession;
+      let contextOverflowAttempts = 0;
+      try {
+        const firstAttempt = await runAgentAttempt({
+          config,
+          root,
+          prompt,
+          next,
+          service,
+          events,
+          options,
+          iteration,
+          runLog,
+          resumedSession: currentSession,
+          sessionGroup
+        });
+        currentSession = firstAttempt.session ?? currentSession;
+      } catch (error) {
+        if (!isContextOverflowError(error) || !config.agent.recovery.contextOverflow.enabled || contextOverflowAttempts >= config.agent.recovery.contextOverflow.maxAttempts) {
+          throw error;
+        }
+        contextOverflowAttempts++;
+        const overflowPrompt = await buildContextOverflowPrompt(next, root, runLog, error);
+        const promptPath = await writeRecoveryPrompt(root, runLog, "context-overflow", overflowPrompt);
+        push(events, options, {
+          type: "agent-recovery",
+          iteration,
+          work: next.item,
+          mode: "context-overflow",
+          reason: contextOverflowMessage(error),
+          prompt: promptPath
+        });
+        await runLog?.append({ type: "agent-recovery", mode: "context-overflow", reason: contextOverflowMessage(error), prompt: promptPath });
+        await service.clearActiveRunAgentSession(sessionGroup);
+        const overflowAttempt = await runAgentAttempt({
+          config,
+          root,
+          prompt: overflowPrompt,
+          next,
+          service,
+          events,
+          options,
+          iteration,
+          runLog,
+          resumedSession: undefined,
+          sessionGroup
+        });
+        currentSession = overflowAttempt.session;
+      }
 
       let completionError = await tryFinalizeCompletedWork(service, next, root, events, options, iteration);
       if (completionError && config.agent.recovery.retry.enabled) {
@@ -712,6 +746,69 @@ ${originalPromptSection}
 `;
 }
 
+async function buildContextOverflowPrompt(result: NextResult, root: string, runLog: RunLog | null, error: unknown): Promise<string> {
+  const taskTail = result.context.files.task ? await readMarkdownTail(root, result.context.files.task, 160) : "No task file is attached to this work item.";
+  const storyTail = result.context.files.spec ? await readMarkdownTail(root, result.context.files.spec, 120) : "No story spec is attached to this work item.";
+  const gitStatus = await gitText(root, ["status", "--short"], "(git status unavailable)");
+  const gitDiffStat = await gitText(root, ["diff", "--stat"], "(git diff --stat unavailable)");
+  const logLine = runLog ? `Previous run log: ${runLog.dir}` : "Previous run log: disabled";
+
+  return `# SDLC Context Overflow Continuation
+
+The previous agent session ran out of model context, so SDLC is starting a fresh thread for the same active work item. Continue from the repository state, task/story markdown, and uncommitted changes. Do not try to resume the exhausted session.
+
+## Overflow Error
+
+${contextOverflowMessage(error)}
+
+## Work Item
+
+- Type: ${result.item.type}
+- ID: ${result.item.id}
+- Action: ${result.item.action}
+- Epic: ${result.item.epicId}
+${result.item.type === "task" && result.item.storyId ? `- Story: ${result.item.storyId}` : ""}
+- Status: ${result.item.status}
+- Title: ${result.item.title}
+
+## Context Files
+
+- Epic requirements: ${result.context.files.requirements}
+- Epic design: ${result.context.files.design}
+${result.context.files.epicContext ? `- Epic shared context: ${result.context.files.epicContext}` : ""}
+${result.context.files.spec ? `- Story spec: ${result.context.files.spec}` : ""}
+${result.context.files.storyContext ? `- Story shared context: ${result.context.files.storyContext}` : ""}
+${result.context.files.task ? `- Task: ${result.context.files.task}` : ""}
+- ${logLine}
+
+## Current Git Status
+
+\`\`\`text
+${gitStatus.trim() || "(clean)"}
+\`\`\`
+
+## Current Diff Summary
+
+\`\`\`text
+${gitDiffStat.trim() || "(no unstaged diff)"}
+\`\`\`
+
+## Latest Story Context
+
+${storyTail}
+
+## Latest Task Context
+
+${taskTail}
+
+## Required Outcome
+
+${completionContract(result)}
+
+Stay within the original item scope. Inspect files as needed, but avoid replaying broad history. Treat existing uncommitted changes as prior valid work unless you find a concrete issue.
+`;
+}
+
 function completionContract(result: NextResult): string {
   if (result.item.action === "plan-task") {
     return "- Inspect relevant files and tests.\n- Append an implementation plan to task.md.\n- Do not implement code.\n- Leave the task in `in-progress`.\n- Leave planning changes uncommitted for the implementation stage.";
@@ -732,6 +829,31 @@ function completionContract(result: NextResult): string {
     return "- Re-review the addressed concerns.\n- If problems remain, fix them yourself within scope instead of starting another change-request loop.\n- Run relevant verification.\n- Move the task to `done`.\n- Leave changes for `sdlc start` to commit.";
   }
   return "- Satisfy the SDLC completion contract for this item.";
+}
+
+async function gitText(root: string, args: string[], fallback: string): Promise<string> {
+  try {
+    const result = await execa("git", args, { cwd: root });
+    return result.stdout;
+  } catch {
+    return fallback;
+  }
+}
+
+function isContextOverflowError(error: unknown): boolean {
+  return contextOverflowPattern().test(contextOverflowMessage(error));
+}
+
+function contextOverflowMessage(error: unknown): string {
+  if (isAppError(error)) {
+    const details = typeof error.details === "string" ? error.details : JSON.stringify(error.details ?? "");
+    return `${error.message}\n${details}`;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+function contextOverflowPattern(): RegExp {
+  return /ran out of room in the model'?s context window|context window|context length exceeded|maximum context length/i;
 }
 
 function isCompletedActiveRun(result: NextResult): boolean {
@@ -839,7 +961,7 @@ async function createRunLog(
   };
 }
 
-async function writeRecoveryPrompt(root: string, runLog: RunLog | null, mode: "retry" | "escalation", prompt: string): Promise<string | undefined> {
+async function writeRecoveryPrompt(root: string, runLog: RunLog | null, mode: "retry" | "escalation" | "context-overflow", prompt: string): Promise<string | undefined> {
   if (!runLog) return undefined;
   const filePath = path.join(root, runLog.dir, `${mode}-prompt.md`);
   await fs.writeFile(filePath, prompt, "utf8");
